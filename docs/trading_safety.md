@@ -13,7 +13,7 @@ let Some(position) = &fill.position else {
 let units = fill.filled.filter(|_| !fill.existed_before).ok_or("the order changed an older position: do not touch it")?;
 let command = sugar.protect(&position.id, Some(Decimal::new(105, 2)), None).await?;
 service.wait_for_result(&command).await?;
-let command = sugar.close(&position.id, Some(units)).await?; // only what this order bought
+let command = sugar.close_units(&position.id, units).await?; // only what this order bought
 service.wait_for_result(&command).await?;
 ```
 
@@ -70,8 +70,9 @@ match sugar.buy_market("EURUSD", 1000).await {
 ```
 
 `lost.operation`, `lost.client_request_id` and `lost.connection_id` name the trade. `resolve_outcome` asks the connection the trade was
-sent on, also after another `connect`. It keeps asking for 45 seconds while the service is away. If it cannot reach the service at all, it
-returns the same `TradeOutcomeUnknown` again. It also takes a command, for example one in the state `EXECUTION_UNKNOWN`.
+sent on, also after another `connect`. It keeps asking for 45 seconds while the service is away or something on the way answers instead of
+it. If it cannot reach the service, or the service refuses the question, it returns `TradeOutcomeUnknown` again: the question failed, not the
+trade. It also takes a command, for example one in the state `EXECUTION_UNKNOWN`.
 
 You get this error unless the service really refused the trade: after the statuses `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `UNKNOWN`, `INTERNAL`
 and `CANCELLED`, after any break of the connection, after an answer that cannot be read, and after an error page of a proxy.
@@ -94,7 +95,8 @@ if tokio::time::timeout(limit, sugar.buy_market("EURUSD", 1000)).await.is_err() 
 They are kept in memory until you take them. A better way to limit the time is `call_timeout` on the builder: it returns the error.
 `account.sent_trades()` lists the trades this object sent, with their answers.
 
-Stopping always wins: after you drop a future or abort a task, the SDK sends nothing more.
+Stopping always wins: after you drop a future or abort a task, the SDK sends nothing more. `buy_market_and_wait` reads the symbol and the
+positions before it sends. If you want to look at your stop flag right before the send, use `prepare_order` and then `send_and_wait`.
 
 If your program may stop in the middle of a trade, choose the request id first and store it with the connection id:
 

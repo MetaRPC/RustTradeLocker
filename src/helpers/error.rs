@@ -81,12 +81,15 @@ impl Error {
         self
     }
 
-    /// True when asking again later can help: the service is away, slow, or busy.
+    /// True when asking again later can help: the service is away, slow, or busy, or something on the way answered instead of it.
     pub(crate) fn is_passing(&self) -> bool {
-        matches!(
-            self.status_code(),
-            Some(Code::Unavailable | Code::DeadlineExceeded)
-        ) || matches!(self.code(), "RATE_LIMITED" | "AUTHORITY_BUSY")
+        let made_up = matches!(self, Error::Api(e) if !e.definite);
+        made_up
+            || matches!(
+                self.status_code(),
+                Some(Code::Unavailable | Code::DeadlineExceeded)
+            )
+            || matches!(self.code(), "RATE_LIMITED" | "AUTHORITY_BUSY")
     }
 }
 
@@ -137,6 +140,8 @@ pub struct ApiException {
     pub client_request_id: Option<String>,
     /// The connection id a failed Connect tried, or the one a failed trading call was for. Keep it private.
     pub connection_id: Option<String>,
+    /// The service or this SDK said so, not the network.
+    pub(crate) definite: bool,
 }
 
 impl fmt::Debug for ApiException {
@@ -163,12 +168,16 @@ impl ApiException {
             status_code,
             client_request_id: None,
             connection_id: None,
+            definite: true,
         }
     }
 
     pub(crate) fn from_status(status: &Status) -> Self {
         let code = reason_of(status.message()).unwrap_or_else(|| status_name(status.code()));
-        ApiException::new(code, status.message(), status.code())
+        ApiException {
+            definite: is_refusal(status),
+            ..ApiException::new(code, status.message(), status.code())
+        }
     }
 }
 

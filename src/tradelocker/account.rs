@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
+use std::io::Write;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -88,16 +89,31 @@ pub struct TradeLockerAccount {
 /// One connection, as it was when a call was made.
 struct Fixed {
     id: String,
-    /// The broker account behind the id, when this object connected it.
-    account_id: Option<String>,
+    /// See [`Bound::owner`].
+    owner: u64,
 }
 
-/// What this object knows about a connection id. The same id can be used for another account after a disconnect.
+/// What this object knows about a connection id it has used. The same id can be used for another account after a disconnect.
 #[derive(Default, Clone)]
 struct Bound {
-    account_id: String,
+    /// The broker account behind the id, as far as this object knows.
+    account_id: Option<String>,
+    /// Grows when the id gets, or may have got, another broker account.
+    owner: u64,
     /// Grows with every connect and disconnect of this id.
     generation: u64,
+    /// Connects for another broker account that have no answer yet.
+    being_reused: u32,
+    closed: bool,
+}
+
+/// Whether a connection id still has the broker account it had.
+#[derive(PartialEq)]
+enum Owner {
+    Same,
+    /// A Connect for another account is on its way.
+    Unsure,
+    Other,
 }
 
 struct Inner {
@@ -208,7 +224,7 @@ pub struct SentTrade {
     pub resting: bool,
     /// The first answer, when there was one.
     pub answer: Option<Box<Command>>,
-    account_id: Option<String>,
+    owner: u64,
 }
 
 impl fmt::Debug for SentTrade {
@@ -374,7 +390,8 @@ impl TradeLockerAccount {
         }
     }
 
-    /// The connections this object opened and did not disconnect, oldest first. Each of them is billed.
+    /// The connections this object opened or confirmed ([`connect_by_token`](Self::connect_by_token)) and did not disconnect, oldest
+    /// first. Each of them is billed.
     ///
     /// It also holds the id of a [`connect`](Self::connect) whose answer was lost, because that connection may be open.
     pub fn connection_ids(&self) -> Vec<String> {
@@ -386,10 +403,10 @@ impl TradeLockerAccount {
     /// When the same connection id is later used for another broker account, its calls return the error `CONNECTION_REUSED`.
     pub fn at_connection(&self, connection_id: impl Into<String>) -> Self {
         let id = connection_id.into();
-        let account_id = self.state().bound.get(&id).map(|b| b.account_id.clone());
+        let owner = self.state().bound.get(&id).map_or(0, |b| b.owner);
         TradeLockerAccount {
             inner: self.inner.clone(),
-            fixed: Some(Arc::new(Fixed { id, account_id })),
+            fixed: Some(Arc::new(Fixed { id, owner })),
         }
     }
 
@@ -406,22 +423,45 @@ impl TradeLockerAccount {
         self.state().bound.get(id).map_or(0, |b| b.generation)
     }
 
-    /// Refuses to go on when the connection id now belongs to another broker account.
-    pub(crate) fn still_the_same(&self) -> Result<()> {
+    fn owner(&self) -> Owner {
         let Some(fixed) = &self.fixed else {
-            return Ok(());
+            return Owner::Same;
         };
-        let now = self
-            .state()
-            .bound
-            .get(&fixed.id)
-            .map(|b| b.account_id.clone());
-        if now == fixed.account_id {
+        let state = self.state();
+        let now = state.bound.get(&fixed.id);
+        match now.map_or((0, 0), |b| (b.owner, b.being_reused)) {
+            (owner, _) if owner != fixed.owner => Owner::Other,
+            (_, 0) => Owner::Same,
+            _ => Owner::Unsure,
+        }
+    }
+
+    /// Refuses to go on when the connection id belongs, or may belong, to another broker account now.
+    pub(crate) fn still_the_same(&self) -> Result<()> {
+        if self.owner() == Owner::Same {
             return Ok(());
         }
-        let text = "CONNECTION_REUSED: this was started before the connection id was used for another account; nothing was sent";
+        let text = "CONNECTION_REUSED: since this was started, the connection id was used for another account; this call was not sent";
         let error = ApiException::new("CONNECTION_REUSED", text, Code::FailedPrecondition);
-        Err(Error::from(error).at(&fixed.id))
+        Err(Error::from(error).at(&self.id()))
+    }
+
+    /// The service says which broker account is behind an id.
+    fn confirmed(&self, id: &str, account_id: &str) {
+        if id.is_empty() || account_id.is_empty() {
+            return;
+        }
+        let mut state = self.state();
+        state.remember_connection(id);
+        let bound = state.bound.entry(id.to_string()).or_default();
+        let known = bound.account_id.replace(account_id.to_string());
+        bound.closed = false;
+        if known.is_some_and(|known| known != account_id) {
+            bound.owner += 1;
+            bound.generation += 1;
+            drop(state);
+            self.inner.reused.send_modify(|n| *n += 1);
+        }
     }
 
     /// The grant of the last sign-in, or an empty text. Keep it private. You can store it and use
@@ -475,9 +515,7 @@ impl TradeLockerAccount {
         let Some(last) = found.last() else {
             return Where::Unknown;
         };
-        let same = |t: &SentTrade| {
-            t.connection_id == last.connection_id && t.account_id == last.account_id
-        };
+        let same = |t: &SentTrade| t.connection_id == last.connection_id && t.owner == last.owner;
         if !found.iter().all(same) {
             return Where::Ambiguous;
         }
@@ -485,7 +523,7 @@ impl TradeLockerAccount {
             inner: self.inner.clone(),
             fixed: Some(Arc::new(Fixed {
                 id: last.connection_id.clone(),
-                account_id: last.account_id.clone(),
+                owner: last.owner,
             })),
         };
         Where::At(Box::new(account), last.resting)
@@ -559,15 +597,19 @@ impl TradeLockerAccount {
             let (id, created) = account.choose_connection_id(&request.account_id);
             let call = rpc!(ConnectionClient.connect);
             let (grant_id, account_id) = (request.grant_id.clone(), request.account_id.clone());
+            // The service changes the account of the id before its answer is here, and the answer can be lost.
+            let mut reuse = account.start_reuse(&id, &account_id);
             let sent = account.request(request, Some(&id))?;
             let answer = account.attempt(sent, deadline, &call).await;
-            let mut state = account.state();
             let data = match answer {
                 Ok(reply) => reply.data.filter(|d| !d.id.is_empty()),
                 Err(failed) => {
-                    // A refusal is about this call. An id from before it can still be open.
-                    if failed.is_refusal() && created {
-                        state.forget_connection(&id);
+                    if failed.is_refusal() {
+                        reuse.end(false);
+                        // A refusal is about this call. An id from before it can still be open.
+                        if created {
+                            account.state().forget_connection(&id);
+                        }
                     }
                     return Err(failed.into_error().at(&id));
                 }
@@ -577,21 +619,19 @@ impl TradeLockerAccount {
                 let error = ApiException::new("INTERNAL", none, Code::Internal);
                 return Err(Error::from(error).at(&id));
             };
+            reuse.end(data.id == id); // the trial chooses its own
+            let mut state = account.state();
             state.unanswered.retain(|_, unanswered| *unanswered != id);
             if data.id != id && created {
-                state.forget_connection(&id); // the trial chooses its own
+                state.forget_connection(&id);
             }
             state.remember_connection(&data.id);
             let bound = state.bound.entry(data.id.clone()).or_default();
-            let reused = bound.account_id != account_id;
-            bound.account_id = account_id;
+            bound.account_id = Some(account_id);
+            bound.closed = false;
             bound.generation += 1;
             state.grant_id = grant_id;
             state.id = data.id.clone();
-            drop(state);
-            if reused {
-                account.inner.reused.send_modify(|n| *n += 1);
-            }
             Ok(data)
         }
     }
@@ -600,7 +640,16 @@ impl TradeLockerAccount {
     pub fn connect_by_token(
         &self,
     ) -> impl Future<Output = Result<ConnectionReply>> + Send + 'static {
-        self.read(Ok(()), Empty {}, rpc!(ConnectionClient.connect_by_token))
+        let account = self.clone();
+        let id = self.id();
+        let reply = self.read(Ok(()), Empty {}, rpc!(ConnectionClient.connect_by_token));
+        async move {
+            let reply = reply.await?;
+            if let Some(data) = &reply.data {
+                account.confirmed(&id, &data.account_id);
+            }
+            Ok(reply)
+        }
     }
 
     /// Repairs the broker link of the connection; `force` rebuilds it even when it is alive. Nothing is sent to the market. Not retried.
@@ -613,10 +662,15 @@ impl TradeLockerAccount {
         };
         let here = self.here();
         let id = here.id();
-        let answer = self.once(request, Some(id), rpc!(ConnectionClient.reconnect));
+        let call = rpc!(ConnectionClient.reconnect);
+        let answer = self.once(request, Some(id.clone()), call);
         async move {
             here.still_the_same()?;
-            answer.await
+            let reply = answer.await?;
+            if let Some(data) = &reply.data {
+                here.confirmed(&id, &data.account_id);
+            }
+            Ok(reply)
         }
     }
 
@@ -659,37 +713,50 @@ impl TradeLockerAccount {
         if answer.is_ok() || gone {
             let mut state = self.state();
             state.forget_connection(&id);
-            if let Some(bound) = state.bound.get_mut(&id) {
-                bound.generation += 1;
-            }
+            let bound = state.bound.entry(id).or_default();
+            bound.generation += 1;
+            bound.closed = true;
         }
         answer.map(|_| ())
     }
 
-    /// Closes every connection of [`connection_ids`](Self::connection_ids), and returns the ones that could not be closed.
+    /// Closes every connection of [`connection_ids`](Self::connection_ids) and the one in use ([`id`](Self::id)), all at the same time,
+    /// and returns the ones that could not be closed.
     ///
-    /// It tries all of them. A connection that is already gone counts as closed. An empty list means that nothing is billed any more.
+    /// A connection that is already gone counts as closed. An empty list means that nothing this object used is billed any more.
     #[must_use = "a connection that could not be closed stays billed"]
     pub async fn disconnect_all(&self) -> Vec<FailedDisconnect> {
-        let mut failed = Vec::new();
-        for connection_id in self.connection_ids() {
+        let all = self.to_close().into_iter().map(|connection_id| async move {
             match self.disconnect_from(connection_id.as_str()).await {
                 Err(error) if error.code() != "TERMINAL_INSTANCE_NOT_FOUND" => {
-                    failed.push(FailedDisconnect {
+                    Some(FailedDisconnect {
                         connection_id,
                         error,
-                    });
+                    })
                 }
-                _ => {}
+                _ => None,
             }
+        });
+        let results = futures_util::future::join_all(all).await;
+        results.into_iter().flatten().collect()
+    }
+
+    /// Everything that can be open: also the connection in use, when this object has not opened it but used it.
+    fn to_close(&self) -> Vec<String> {
+        let state = self.state();
+        let mut ids = state.connection_ids.clone();
+        let in_use = state.bound.get(&state.id).is_some_and(|b| !b.closed);
+        if in_use && !ids.contains(&state.id) {
+            ids.push(state.id.clone());
         }
-        failed
+        ids
     }
 
     /// Closes every connection when it is dropped: also when your task is aborted, when it panics, or when its runtime shuts down.
     ///
     /// Call [`finish`](DisconnectGuard::finish) at the normal end. Only when that did not happen, dropping it disconnects, and that blocks
-    /// the thread for 10 seconds at most. It cannot help when the process is killed or ends with `std::process::exit`.
+    /// the thread for about 10 seconds at most, and prints a warning to stderr when something could not be closed. It cannot help when
+    /// the process is killed, ends with `std::process::exit`, is built with `panic = "abort"`, or when the guard is in a `static`.
     pub fn disconnect_guard(&self) -> DisconnectGuard {
         DisconnectGuard {
             account: Some(self.clone()),
@@ -938,6 +1005,31 @@ impl TradeLockerAccount {
         (id, true)
     }
 
+    /// Marks an id that had another broker account. From now on nothing that was started before is sent on it.
+    fn start_reuse(&self, id: &str, account_id: &str) -> Reuse<'_> {
+        let mut state = self.state();
+        let reused = state.bound.get_mut(id).filter(|b| match &b.account_id {
+            Some(known) => known != account_id,
+            // Not known, but closed: this Connect opens something new.
+            None => b.closed,
+        });
+        let is_reuse = reused.is_some();
+        if let Some(bound) = reused {
+            bound.being_reused += 1;
+            bound.generation += 1;
+        }
+        drop(state);
+        if is_reuse {
+            self.inner.reused.send_modify(|n| *n += 1);
+        }
+        Reuse {
+            account: self,
+            id: id.to_string(),
+            account_id: account_id.to_string(),
+            pending: is_reuse,
+        }
+    }
+
     fn channel(&self) -> Result<(Checked, u64)> {
         let runtime = Handle::try_current().map_err(|_| Error::NoRuntime)?.id();
         let mut link = self.link();
@@ -970,9 +1062,10 @@ impl TradeLockerAccount {
         metadata.insert("apikey", self.inner.api_key_value.clone());
         if let Some(id) = id.filter(|id| !id.is_empty()) {
             let wrong = |_| invalid("The connection id cannot be sent.");
-            let mut id: AsciiMetadataValue = id.parse().map_err(wrong)?;
-            id.set_sensitive(true);
-            metadata.insert("id", id);
+            let mut value: AsciiMetadataValue = id.parse().map_err(wrong)?;
+            value.set_sensitive(true);
+            metadata.insert("id", value);
+            self.state().bound.entry(id.to_string()).or_default(); // it is in use now
         }
         Ok(request)
     }
@@ -1085,7 +1178,7 @@ impl TradeLockerAccount {
             account
                 .still_the_same()
                 .map_err(|e| e.about(&client_request_id))?;
-            let account_id = account.fixed.as_ref().and_then(|f| f.account_id.clone());
+            let owner = account.fixed.as_ref().map_or(0, |f| f.owner);
             let mut on_its_way = OnItsWay {
                 account: &account,
                 trade: SentTrade {
@@ -1094,7 +1187,7 @@ impl TradeLockerAccount {
                     connection_id,
                     resting,
                     answer: None,
-                    account_id,
+                    owner,
                 },
                 answered: false,
             };
@@ -1165,18 +1258,22 @@ impl TradeLockerAccount {
                 return None;
             }
             let next = loop {
+                let owner = live.account.owner();
+                if owner == Owner::Other {
+                    break live.account.still_the_same().map(|()| None);
+                }
                 let next = tokio::select! {
                     biased;
-                    _ = closed.wait_for(|closed| *closed) => Ok(None),
-                    Ok(_) = stopped.wait_for(|stopped| *stopped) => Ok(None),
-                    Ok(()) = reused.changed() => continue_or_end(&live),
-                    next = live.next() => next.map(Some),
+                    _ = closed.wait_for(|closed| *closed) => break Ok(None),
+                    Ok(_) = stopped.wait_for(|stopped| *stopped) => break Ok(None),
+                    Ok(()) = reused.changed() => continue,
+                    next = live.next(), if owner == Owner::Same => next,
                 };
-                match next {
-                    Ok(None) if !*closed.borrow() && !*stopped.borrow() => {}
-                    // The service can keep a stream alive on an id that has another account now.
-                    Ok(Some(event)) => break live.account.still_the_same().map(|()| Some(event)),
-                    end => break end,
+                // The service can keep a stream alive on an id that has another account now.
+                match (next, live.account.owner()) {
+                    (Ok(event), Owner::Same) => break Ok(Some(event)),
+                    (Ok(event), _) => live.waiting.push_front(event),
+                    (Err(error), _) => break Err(error),
                 }
             };
             live.ended = !matches!(next, Ok(Some(_)));
@@ -1217,9 +1314,40 @@ impl State {
     }
 }
 
-/// After a connection id got another account: ends a stream of the old one.
-fn continue_or_end<T, F>(live: &Live<T, F>) -> Result<Option<StreamEvent>> {
-    live.account.still_the_same().map(|()| None)
+/// A Connect on an id that had another broker account. Until it has a clear answer, nobody knows which account is behind the id.
+struct Reuse<'a> {
+    account: &'a TradeLockerAccount,
+    id: String,
+    account_id: String,
+    pending: bool,
+}
+
+impl Reuse<'_> {
+    /// `changed` says whether the id has, or may have, the new account now.
+    fn end(&mut self, changed: bool) {
+        if !std::mem::take(&mut self.pending) {
+            return;
+        }
+        let mut state = self.account.state();
+        if let Some(bound) = state.bound.get_mut(&self.id) {
+            bound.being_reused -= 1;
+            if changed {
+                bound.owner += 1;
+                bound.generation += 1;
+                bound.closed = false;
+                bound.account_id = Some(std::mem::take(&mut self.account_id));
+            }
+        }
+        drop(state);
+        self.account.inner.reused.send_modify(|n| *n += 1);
+    }
+}
+
+impl Drop for Reuse<'_> {
+    /// No clear answer: it was lost, or the future was dropped.
+    fn drop(&mut self) {
+        self.end(true);
+    }
 }
 
 /// Why an attempt gave no answer.
@@ -1282,6 +1410,9 @@ where
         // Before the first timer, which would panic without a runtime.
         Handle::try_current().map_err(|_| Error::NoRuntime)?;
         loop {
+            if !self.waiting.is_empty() {
+                self.keep_newest();
+            }
             if let Some(event) = self.waiting.pop_front() {
                 return Ok(event);
             }
@@ -1290,7 +1421,7 @@ where
                 Ok(step) => match step? {
                     Ok(Some(event)) => {
                         self.wait = FIRST_WAIT;
-                        self.keep_newest(event);
+                        self.waiting.push_back(event);
                         continue;
                     }
                     // The service ends streams normally when it is updated, and expects the client to subscribe again.
@@ -1346,19 +1477,20 @@ where
         }
     }
 
-    /// Reads everything that has already arrived, and keeps only the newest of each kind.
-    fn keep_newest(&mut self, first: StreamEvent) {
+    /// Reads everything that has already arrived, and keeps only the newest of each kind, at the place of the older one.
+    fn keep_newest(&mut self) {
         let kind = |e: &StreamEvent| e.quote.as_ref().map(|q| q.symbol_id.clone());
-        self.waiting.push_back(first);
-        let Some(source) = self.source.as_mut() else {
+        let Some(source) = self.source.as_mut().filter(|_| self.after.is_none()) else {
             return;
         };
         for _ in 0..MOST_SKIPPED {
             match source.message().now_or_never() {
                 Some(Ok(Some(event))) => {
                     let same = kind(&event);
-                    self.waiting.retain(|older| kind(older) != same);
-                    self.waiting.push_back(event);
+                    match self.waiting.iter_mut().find(|older| kind(older) == same) {
+                        Some(older) => *older = event,
+                        None => self.waiting.push_back(event),
+                    }
                 }
                 Some(end) => {
                     self.after = Some(end);
@@ -1438,7 +1570,7 @@ impl Drop for DisconnectGuard {
         let Some(account) = self.account.take() else {
             return;
         };
-        if account.connection_ids().is_empty() {
+        if account.to_close().is_empty() {
             return;
         }
         // A thread and a runtime of its own: the runtime of this task can be shutting down.
@@ -1447,10 +1579,19 @@ impl Drop for DisconnectGuard {
                 .enable_all()
                 .build();
             if let Ok(runtime) = runtime {
-                runtime.block_on(async {
-                    let all = account.disconnect_all();
-                    let _ = tokio::time::timeout(DISCONNECT_LIMIT, all).await;
-                });
+                let limit = DISCONNECT_LIMIT + Duration::from_secs(1);
+                let all = async { tokio::time::timeout(limit, account.disconnect_all()).await };
+                let _ = runtime.block_on(all);
+            }
+            let left = account.to_close();
+            if !left.is_empty() {
+                let left: Vec<String> = left.iter().map(|id| masked(id)).collect();
+                // Not eprintln: it panics when nobody reads stderr any more.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "WARNING: these connections may still be open and billed: {}",
+                    left.join(", ")
+                );
             }
         };
         if let Ok(thread) = std::thread::Builder::new().spawn(work) {
@@ -1697,6 +1838,17 @@ mod tests {
     }
 
     #[test]
+    fn the_key_and_the_connection_id_are_marked_as_secret() {
+        let account = TradeLockerAccount::new("key-1").unwrap();
+        let request = account.request(Empty {}, Some("id-1")).unwrap();
+        for (name, value) in [("apikey", "key-1"), ("id", "id-1")] {
+            let sent = request.metadata().get(name).unwrap();
+            assert_eq!(sent.to_str().unwrap(), value);
+            assert!(sent.is_sensitive(), "{name}"); // logs and header tables leave it out
+        }
+    }
+
+    #[test]
     fn sent_trades_do_not_grow_for_ever() {
         let mut state = State::default();
         for i in 0..SENT_TRADES_KEPT + 5 {
@@ -1706,7 +1858,7 @@ mod tests {
                 connection_id: String::new(),
                 resting: false,
                 answer: None,
-                account_id: None,
+                owner: 0,
             });
         }
         assert_eq!(state.sent.len(), SENT_TRADES_KEPT);

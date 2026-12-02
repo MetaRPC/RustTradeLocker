@@ -11,6 +11,7 @@
 
 use std::error::Error;
 use std::future::Future;
+use std::io::Write;
 use std::sync::Arc;
 
 use metarpc_tradelocker::proto::ProviderAccount;
@@ -18,6 +19,20 @@ use metarpc_tradelocker::TradeLockerAccount;
 use tokio::sync::watch;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// Prints a line. `println!` panics when nobody reads the output any more (`| head`, a closed terminal), and the clean-up must go on.
+pub fn say(line: impl AsRef<str>) {
+    let line = line.as_ref();
+    let mut out = std::io::stdout();
+    if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+        complain(line);
+    }
+}
+
+/// Prints a line to stderr. Like [`say`], it never panics.
+pub fn complain(line: impl AsRef<str>) {
+    let _ = writeln!(std::io::stderr(), "{}", line.as_ref());
+}
 
 /// Tells an example to stop. Cloning it is cheap.
 #[derive(Clone)]
@@ -29,7 +44,7 @@ impl Stop {
         Stop(Arc::new(watch::Sender::new(false)))
     }
 
-    /// Set by Ctrl+C, by SIGTERM (Unix), by Ctrl+Break and by closing the window (Windows). It listens until the program ends, so a second Ctrl+C does not kill the clean-up.
+    /// Set by Ctrl+C, by SIGTERM and SIGHUP (Unix: the terminal closes), by Ctrl+Break and by closing the window (Windows). It listens until the program ends, so a second Ctrl+C does not kill the clean-up.
     pub fn on_signals() -> Self {
         let stop = Stop::by_hand();
         let on_signal = stop.clone();
@@ -38,7 +53,7 @@ impl Stop {
                 if signal().await.is_err() {
                     return;
                 }
-                eprintln!("Stopping. Please wait for the clean-up.");
+                complain("Stopping. Please wait for the clean-up.");
                 on_signal.now();
             }
         });
@@ -73,9 +88,11 @@ impl Stop {
 async fn signal() -> std::io::Result<()> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut hang_up = signal(SignalKind::hangup())?;
     tokio::select! {
         result = tokio::signal::ctrl_c() => result,
         _ = terminate.recv() => Ok(()),
+        _ = hang_up.recv() => Ok(()),
     }
 }
 
@@ -117,12 +134,12 @@ async fn choose(accounts: Vec<ProviderAccount>) -> Result<ProviderAccount> {
         return Err("This sign-in has no accounts.".into());
     }
     for account in &accounts {
-        println!("{}", show(account));
+        say(show(account));
     }
     let wanted = match setting("TRADELOCKER_ACCOUNT_NUMBER") {
         Some(number) => number,
         None => {
-            println!("Account number to use:");
+            say("Account number to use:");
             let read = || -> std::io::Result<String> {
                 let mut line = String::new();
                 std::io::stdin().read_line(&mut line)?;
@@ -165,10 +182,10 @@ pub async fn connected(
     // Also when the answer of connect was lost: that connection may be open and billed.
     for failed in guard.finish().await {
         let id = &failed.connection_id;
-        eprintln!(
-            "WARNING: connection {id} may still be open and billed: {}",
-            failed.error
-        );
+        let error = &failed.error;
+        complain(format!(
+            "WARNING: connection {id} may still be open and billed: {error}"
+        ));
     }
     result
 }
@@ -183,7 +200,7 @@ pub async fn start(run: impl AsyncFnOnce(&TradeLockerAccount, &Stop) -> Result<(
     let code = match result {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("{error}");
+            complain(error.to_string());
             1
         }
     };

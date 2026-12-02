@@ -2,7 +2,7 @@
 
 pub mod common;
 
-use common::Stop;
+use common::{say, Stop};
 use metarpc_tradelocker::{to_decimal, Decimal, TradeLockerAccount, TradeLockerService};
 
 fn show(value: Option<Decimal>) -> String {
@@ -13,10 +13,13 @@ async fn read(account: &TradeLockerAccount) -> common::Result<()> {
     let summary = account.account_summary().await?;
     let balance = show(to_decimal(&summary.balance)?);
     let equity = show(to_decimal(&summary.equity)?);
-    println!("balance {balance} {}, equity {equity}", summary.currency);
+    say(format!(
+        "balance {balance} {}, equity {equity}",
+        summary.currency
+    ));
     let service = TradeLockerService::new(account.clone());
     let quote = service.quote("EURUSD").await?;
-    println!("EURUSD {} / {}", show(quote.bid), show(quote.ask));
+    say(format!("EURUSD {} / {}", show(quote.bid), show(quote.ask)));
     Ok(())
 }
 

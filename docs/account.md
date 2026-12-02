@@ -56,10 +56,12 @@ One account object can open several connections, one after another. Calls use th
 * Each `connect` gets a new GUID from the SDK. When the answer of `connect` is lost, calling it again for the same account uses the same
   GUID, so you do not open a second connection.
 * Symbol ids belong to one connection. Another account can have other ids.
-* When a connect is refused, its id is forgotten only if this call made it. An id from a lost `connect` stays in `connection_ids()`.
+* After a restart with a fixed GUID, `connect_by_token()` tells the SDK which account is behind it, and adds it to `connection_ids()`.
+* When a connect is refused, its id is forgotten only if this call made it. An error made up by the network is never a refusal. An id from a lost `connect` stays in `connection_ids()`.
   The error names the id it tried: `error.connection_id()`.
 * If you use your own GUID for one account, disconnect, and then use it for another account, everything from before ends with
-  `CONNECTION_REUSED`. Nothing is sent to the wrong account. The SDK can see this only inside one account object and its clones.
+  `CONNECTION_REUSED`, from the moment the new `connect` is sent, also when its answer is late or lost. Nothing is sent to the wrong account.
+  The SDK can see this only inside one account object and its clones.
 
 ```rust
 account.connect("1").await?;

@@ -4,7 +4,7 @@ pub mod common;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use common::Stop;
+use common::{say, Stop};
 use metarpc_tradelocker::proto::{BarsRequest, HistoryRequest};
 use metarpc_tradelocker::TradeLockerAccount;
 
@@ -13,10 +13,10 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 async fn read(account: &TradeLockerAccount) -> common::Result<()> {
     let capabilities = account.get_capabilities().await?;
     let types = capabilities.order_types.join(", ");
-    println!("{}: order types {types}", capabilities.provider);
+    say(format!("{}: order types {types}", capabilities.provider));
 
     let symbols = account.symbols().await?.instruments;
-    println!("{} instruments", symbols.len());
+    say(format!("{} instruments", symbols.len()));
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
     if let Some(first) = symbols.first() {
@@ -28,7 +28,7 @@ async fn read(account: &TradeLockerAccount) -> common::Result<()> {
             limit: 10,
         };
         let bars = account.bars(request).await?.bars;
-        println!("{} bars of {}", bars.len(), first.name);
+        say(format!("{} bars of {}", bars.len(), first.name));
     }
 
     let last_week = HistoryRequest {
@@ -37,10 +37,13 @@ async fn read(account: &TradeLockerAccount) -> common::Result<()> {
         limit: 100,
     };
     let deals = account.history(last_week).await?.deals;
-    println!("{} deals in the last 7 days", deals.len());
+    say(format!("{} deals in the last 7 days", deals.len()));
 
     for entry in account.journal().await?.entries {
-        println!("{} {} {}", entry.timestamp_ms, entry.kind, entry.message);
+        say(format!(
+            "{} {} {}",
+            entry.timestamp_ms, entry.kind, entry.message
+        ));
     }
     Ok(())
 }

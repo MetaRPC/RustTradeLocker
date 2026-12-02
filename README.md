@@ -95,8 +95,9 @@ They ask which account to use and refuse live accounts. They disconnect after an
 
 ## What happens on Ctrl+C
 
-Rust does **not** clean up by itself on Ctrl+C or SIGTERM. The process just ends, the connection stays open and billed, and positions stay
-open. Your program must catch the signal, as the quick start and the examples do (`tokio::signal`).
+Rust does **not** clean up by itself on Ctrl+C, SIGTERM or SIGHUP (the terminal closes). The process just ends, the connection stays open
+and billed, and positions stay open. Your program must catch the signal, as the examples do (`tokio::signal`). The quick start catches only
+Ctrl+C. Once tokio has caught a signal, a second one does not kill the clean-up.
 
 | When | What the trading example does |
 | :-- | :-- |
@@ -104,7 +105,8 @@ open. Your program must catch the signal, as the quick start and the examples do
 | after the buy | tries once to close the position, then disconnects |
 | something goes wrong after the buy | prints `WARNING: position <id> may still be open` |
 
-`kill -9`, a power cut and `std::process::exit` cannot be caught.
+`kill -9`, a power cut and `std::process::exit` cannot be caught. With `panic = "abort"` in your Cargo.toml nothing is cleaned up after a
+panic. `println!` panics when nobody reads the output any more (`| head`, a closed terminal): the examples print with a function that does not.
 
 ## Three layers
 
@@ -123,7 +125,7 @@ open. Your program must catch the signal, as the quick start and the examples do
 - **A trade you drop is remembered.** A timeout or an aborted task drops the future, and then it cannot return an error. Ask `account.take_dropped_trades()`.
 - **The first answer is often `SUBMITTED`.** The result is not known yet. `wait_for_result` asks until there is one.
 - **`COMPLETED` means the processing finished, not that everything was filled.** `buy_market_and_wait` gives you the real position.
-- **A netting account adds an order to your older position.** `fill.existed_before` and `fill.filled` tell you. Close only the units you bought.
+- **A netting account adds an order to your older position.** `fill.existed_before` and `fill.filled` tell you. Close only the units you bought: `close_units`. `close` closes everything.
 - A command can also come back as `EXECUTION_UNKNOWN`. It is neither success nor failure.
 - A refused trade is not an error. It comes back as a command with the state `REJECTED` and an `error_code`.
 - **Every call stays on the connection that was in use when you made it.** Connecting another account never moves an order or a stream.

@@ -19,6 +19,7 @@ let positions = service.positions(Some("EURUSD")).await?;
 | `history(from_ms, to_ms)`, `bars(symbol, period, from_ms, to_ms)` | at most 31 days and 1000 entries; see `has_more` |
 | `order(symbol, side, type, quantity, options)` | places an order, sent exactly once |
 | `order_and_wait(symbol, side, quantity, options)` | a market order, its result and its position |
+| `prepare_order(symbol, side, quantity, options)` | reads what the order needs and sends nothing; `send_and_wait()` then sends it at once |
 | `wait_for_result(&command)` | asks until the command has a final state, at most 45 seconds |
 | `resolve_outcome(&lost)` | asks what became of a trade whose answer was lost, or of a command |
 | `at_connection(connection_id)` | a copy that always uses one connection |

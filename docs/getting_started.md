@@ -91,11 +91,14 @@ for failed in guard.finish().await {
 | What happens | What you need |
 | :-- | :-- |
 | normal end, or an error | `guard.finish()` or `disconnect_all()` |
-| panic, aborted task, runtime shut down | the guard: dropping it disconnects, and blocks the thread for at most 10 seconds |
-| Ctrl+C, SIGTERM | catch it with `tokio::signal`. Without that the process ends and nothing is closed |
+| panic, aborted task, runtime shut down | the guard: dropping it disconnects everything at once, blocks the thread for about 10 seconds at most, and warns on stderr when something stays open |
+| Ctrl+C, SIGTERM, SIGHUP (the terminal closes) | catch it with `tokio::signal`. Without that the process ends and nothing is closed |
+| a broken output pipe (`| head`) | `println!` panics then. Write with `writeln!` and ignore the error, so that your clean-up goes on |
+| `panic = "abort"`, a guard in a `static` | nothing helps: do not do this |
 | `kill -9`, power cut, `std::process::exit` | nothing helps. Disconnect on the next start: store the connection id, or use a fixed GUID |
 
-`disconnect_all()` tries every connection, counts one that is already gone as closed, and returns the ones that failed.
+`disconnect_all()` tries every connection of `connection_ids()` and the one in use, all at the same time. It counts one that is already gone as
+closed, and returns the ones that failed.
 A disconnect takes 10 seconds at most. Once it has started, dropping its future does not take it back.
 
 ## Runtimes

@@ -183,6 +183,68 @@ impl Fill {
     }
 }
 
+/// A market order that is ready to be sent. See [`TradeLockerService::prepare_order`].
+#[derive(Debug)]
+#[must_use = "nothing is sent before send_and_wait"]
+pub struct PreparedOrder {
+    service: TradeLockerService,
+    request: PlaceOrderRequest,
+    before: Vec<Position>,
+    side: Side,
+}
+
+impl PreparedOrder {
+    /// The positions that were open when it was prepared.
+    pub fn positions(&self) -> &[Position] {
+        &self.before
+    }
+
+    /// The id of the symbol, on the connection of this order.
+    pub fn symbol_id(&self) -> &str {
+        &self.request.symbol_id
+    }
+
+    /// Sends the order exactly once, waits for its result and finds the position. Nothing is read before it is sent. Everything that goes
+    /// wrong after that is the error [`TradeOutcomeUnknown`].
+    pub fn send_and_wait(self) -> impl Future<Output = Result<Fill>> + Send + 'static {
+        let PreparedOrder {
+            service: here,
+            request,
+            before,
+            side,
+        } = self;
+        Box::pin(async move {
+            let id = request.client_request_id.clone();
+            let symbol_id = request.symbol_id.clone();
+            let sent = here.account.order_send(request).await?;
+            let mut waiting = Waiting {
+                account: &here.account,
+                lost: TradeOutcomeUnknown::new(
+                    sent.operation.as_str(),
+                    id,
+                    sent.connection_id.as_str(),
+                ),
+                done: false,
+            };
+            let result = here.find_fill(sent, &before, &symbol_id, side).await;
+            waiting.done = true;
+            // The order was sent, so every error leaves its result open.
+            result.map_err(|error| match error {
+                Error::TradeOutcomeUnknown(lost) => lost.into(),
+                error => unknown_because(&waiting.lost, error),
+            })
+        })
+    }
+}
+
+/// The trade is as unknown as before. The error says why nobody could tell.
+fn unknown_because(lost: &TradeOutcomeUnknown, error: Error) -> Error {
+    let mut lost = lost.clone();
+    lost.status_code = error.status_code().unwrap_or(lost.status_code);
+    lost.cause = Some(Arc::new(error));
+    lost.into()
+}
+
 /// A trade to ask about: a [`TradeOutcomeUnknown`], or a [`SentCommand`] or [`Command`] that has no final state yet.
 #[derive(Debug, Clone)]
 pub struct Unresolved {
@@ -492,6 +554,9 @@ impl TradeLockerService {
     /// [`take_dropped_trades`](TradeLockerAccount::take_dropped_trades). `options.price` must be `None`.
     ///
     /// A netting account can add the order to an older position: look at [`Fill::existed_before`] and [`Fill::filled`].
+    ///
+    /// It reads the symbol and the positions before it sends. When you may still want to stop in that time, use
+    /// [`prepare_order`](Self::prepare_order).
     pub fn order_and_wait(
         &self,
         symbol: &str,
@@ -499,43 +564,37 @@ impl TradeLockerService {
         quantity: impl Into<Decimal>,
         options: OrderOptions,
     ) -> impl Future<Output = Result<Fill>> + Send + 'static {
+        let prepared = self.prepare_order(symbol, side, quantity, options);
+        // On the heap, so that the future of the caller stays small.
+        Box::pin(async move { prepared.await?.send_and_wait().await })
+    }
+
+    /// Reads everything a market order needs, and sends nothing. [`PreparedOrder::send_and_wait`] then sends it at once. Until then you can
+    /// drop it, and nothing has happened.
+    pub fn prepare_order(
+        &self,
+        symbol: &str,
+        side: Side,
+        quantity: impl Into<Decimal>,
+        options: OrderOptions,
+    ) -> impl Future<Output = Result<PreparedOrder>> + Send + 'static {
         let here = self.here();
         let request = prepare(side, OrderType::Market, quantity.into(), options);
         let symbol = symbol.to_string();
-        // On the heap, so that the future of the caller stays small.
         Box::pin(async move {
-            let request = request?;
-            let id = request.client_request_id.clone();
+            let mut request = request?;
             let found = here.find_symbol(&symbol).await;
-            let symbol_id = found
-                .as_ref()
-                .map_or_else(|_| String::new(), |i| i.id.clone());
+            let id = request.client_request_id.clone();
+            request.symbol_id = found.map_err(|e| e.about(&id))?.id;
             let before = here.positions(None).await.map_err(|e| e.about(&id))?;
-            let sent = here.send(request, found).await?;
-            let mut waiting = Waiting {
-                account: &here.account,
-                lost: TradeOutcomeUnknown::new(
-                    sent.operation.as_str(),
-                    id,
-                    sent.connection_id.as_str(),
-                ),
-                done: false,
-            };
-            let result = here.find_fill(sent, &before, &symbol_id, side).await;
-            waiting.done = true;
-            // The order was sent, so every error leaves its result open.
-            result.map_err(|error| match error {
-                Error::TradeOutcomeUnknown(lost) => lost.into(),
-                error => {
-                    let mut lost = waiting.lost.clone();
-                    lost.status_code = error.status_code().unwrap_or(Code::Unknown);
-                    lost.cause = Some(Arc::new(error));
-                    lost.into()
-                }
+            Ok(PreparedOrder {
+                service: here,
+                request,
+                before,
+                side,
             })
         })
     }
-
     async fn find_fill(
         &self,
         sent: SentCommand,
@@ -623,8 +682,9 @@ impl TradeLockerService {
     ///
     /// It asks the connection the trade was sent on, also after another `connect`. `None` means that this connection has no record of
     /// the trade. That alone does not prove that nothing happened: check the positions too. A state that is not final
-    /// (see [`wait_for_result`](Self::wait_for_result)) is neither success nor failure. When the service cannot be reached in time, or the
-    /// account is closed, it returns the original [`TradeOutcomeUnknown`].
+    /// (see [`wait_for_result`](Self::wait_for_result)) is neither success nor failure. When the service cannot be reached in time, refuses
+    /// the question, or the account is closed, it returns [`TradeOutcomeUnknown`] again, with the reason as its cause: the question failed,
+    /// not the trade.
     ///
     /// A plain [`Command`] does not know its connection. When its request id was used on several connections, you get the error
     /// `AMBIGUOUS_REQUEST_ID`: say which one with [`Unresolved::at_connection`].
@@ -715,13 +775,9 @@ async fn ask(
                 }
             }
             Ok(Err(e)) if e.is_passing() => {}
-            // A closed account cannot ask. The trade is as unknown as before.
-            Ok(Err(Error::Closed)) => {
-                let mut lost = lost;
-                lost.cause = Some(Arc::new(Error::Closed));
-                return Err(lost.into());
-            }
-            Ok(Err(e)) => return Err(e),
+            Ok(Err(e @ (Error::InvalidArgument(_) | Error::NoRuntime))) => return Err(e),
+            // The question was refused, or the account is closed. That says nothing about the trade.
+            Ok(Err(e)) => return Err(unknown_because(&lost, e)),
             Err(_) => {}
         }
         if start.elapsed() + pause >= timeout {

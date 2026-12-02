@@ -27,7 +27,8 @@ pub use tradelocker::account::{
     TradeLockerAccountBuilder,
 };
 pub use tradelocker::service::{
-    BidAsk, Fill, OrderOptions, OrderType, Side, TradeLockerService, Unresolved, WAIT_FOR_RESULT,
+    BidAsk, Fill, OrderOptions, OrderType, PreparedOrder, Side, TradeLockerService, Unresolved,
+    WAIT_FOR_RESULT,
 };
 pub use tradelocker::sugar::{CloseOutcome, CloseResult, TradeLockerSugar};
 

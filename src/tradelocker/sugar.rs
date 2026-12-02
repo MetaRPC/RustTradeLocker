@@ -226,9 +226,25 @@ impl TradeLockerSugar {
         }
     }
 
-    /// Closes a position, or part of it when `units` is given. Without `units` it first reads the size of the position and then
-    /// closes all of it. An unknown position is the error `POSITION_NOT_FOUND`; nothing is sent then.
+    /// Closes this many units of a position.
+    pub fn close_units(
+        &self,
+        position_id: &str,
+        units: impl Into<Decimal>,
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
+        self.close_some(position_id, Some(units.into()))
+    }
+
+    /// Closes ALL units of a position, on a netting account also the ones that were there before. It first reads the size of the position.
+    /// An unknown position is the error `POSITION_NOT_FOUND`; nothing is sent then.
     pub fn close(
+        &self,
+        position_id: &str,
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
+        self.close_some(position_id, None)
+    }
+
+    fn close_some(
         &self,
         position_id: &str,
         units: Option<Decimal>,

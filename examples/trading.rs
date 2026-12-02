@@ -1,6 +1,6 @@
 //! Buys the smallest EURUSD position on a DEMO account, protects it and closes it. Run: cargo run --example trading
 //!
-//! It needs an account without a position in EURUSD. Ctrl+C before the buy stops it. After the buy it closes the position first.
+//! It needs an account without a position in EURUSD. Ctrl+C before the buy is sent stops it. After that it closes the position first.
 
 pub mod common;
 
@@ -9,13 +9,13 @@ use std::time::Duration;
 use common::Stop;
 use metarpc_tradelocker::proto::{CommandState, Position};
 use metarpc_tradelocker::{
-    to_decimal, Decimal, Error, Fill, Result, SentCommand, TradeLockerAccount, TradeLockerService,
-    TradeLockerSugar,
+    to_decimal, Decimal, Error, OrderOptions, PreparedOrder, Result, SentCommand, Side,
+    TradeLockerAccount, TradeLockerService, TradeLockerSugar,
 };
 
 const SYMBOL: &str = "EURUSD";
 
-/// Says that a position may be open, on EVERY way out of this example, until it is confirmed closed.
+/// Says that a position may be open, on EVERY way out of this example (also a panic), until it is confirmed closed.
 struct MayBeOpen<'a> {
     say: &'a dyn Fn(String),
     position: Option<String>,
@@ -52,7 +52,7 @@ async fn protect(sugar: &TradeLockerSugar, position: &Position) -> Result<Comman
 
 /// Closes the units this order bought, once, and looks whether they are gone.
 async fn close(sugar: &TradeLockerSugar, position: &Position, units: Decimal) -> Result<bool> {
-    match sugar.close(&position.id, Some(units)).await {
+    match sugar.close_units(&position.id, units).await {
         Ok(sent) => {
             settle(sugar, sent).await?;
         }
@@ -70,17 +70,28 @@ async fn close(sugar: &TradeLockerSugar, position: &Position, units: Decimal) ->
     Ok(false)
 }
 
-async fn buy(sugar: &TradeLockerSugar) -> Result<Fill> {
-    let symbol = sugar.service().symbol(SYMBOL).await?;
+/// Reads everything the buy needs. It sends nothing, so it can be stopped at any time.
+async fn prepare(sugar: &TradeLockerSugar) -> common::Result<PreparedOrder> {
+    let service = sugar.service();
+    let symbol = service.symbol(SYMBOL).await?;
     let units = to_decimal(&symbol.min_quantity)?.unwrap_or(Decimal::from(1000));
-    sugar.buy_market_and_wait(SYMBOL, units).await
+    let options = OrderOptions::default();
+    let order = service
+        .prepare_order(SYMBOL, Side::Buy, units, options)
+        .await?;
+    // A netting account would add the order to your own position.
+    let older = order.positions().iter();
+    if older.clone().any(|p| p.symbol_id == order.symbol_id()) {
+        return Err("This example needs an account without a position in EURUSD.".into());
+    }
+    Ok(order)
 }
 
 async fn trade(sugar: &TradeLockerSugar, stop: &Stop, say: &dyn Fn(String)) -> common::Result<()> {
-    // A netting account would add the order to your own position.
-    if !sugar.service().positions(Some(SYMBOL)).await?.is_empty() {
-        return Err("This example needs an account without a position in EURUSD.".into());
-    }
+    let order = match stop.or(prepare(sugar)).await {
+        Some(order) => order?,
+        None => return Err("Stopped before the buy.".into()),
+    };
     if stop.is_set() {
         return Err("Stopped before the buy.".into());
     }
@@ -90,8 +101,8 @@ async fn trade(sugar: &TradeLockerSugar, stop: &Stop, say: &dyn Fn(String)) -> c
         position: None,
         closed: false,
     };
-    // The buy is never broken off: its answer names the position.
-    let fill = match buy(sugar).await {
+    // It is sent now, and never broken off: its answer names the position.
+    let fill = match order.send_and_wait().await {
         Ok(fill) => fill,
         Err(Error::TradeOutcomeUnknown(lost)) => {
             // The answer was lost. Ask what happened. Never send the order again blindly.
@@ -156,5 +167,5 @@ pub async fn run(
 
 #[tokio::main]
 async fn main() {
-    common::start(async |account, stop| run(account, stop, &|line| println!("{line}")).await).await;
+    common::start(async |account, stop| run(account, stop, &|line| common::say(line)).await).await;
 }

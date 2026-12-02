@@ -4,14 +4,14 @@ pub mod common;
 
 use std::time::Duration;
 
-use common::Stop;
+use common::{say, Stop};
 use metarpc_tradelocker::{to_decimal, EventStream, TradeLockerAccount, TradeLockerService};
 
 async fn read(mut events: EventStream) -> common::Result<()> {
     while let Some(event) = events.next().await {
         if let Some(quote) = event?.quote {
             let (bid, ask) = (to_decimal(&quote.bid)?, to_decimal(&quote.ask)?);
-            println!("{bid:?} / {ask:?} at {}", quote.timestamp_ms);
+            say(format!("{bid:?} / {ask:?} at {}", quote.timestamp_ms));
         }
     }
     Ok(())
@@ -30,12 +30,12 @@ pub async fn stream(
     let symbol = service.symbol("EURUSD").await?;
     let events = account
         .on_quotes([symbol.id])
-        .on_reconnect(|lost| println!("{} reconnects: {}", lost.stream, lost.reason.code));
+        .on_reconnect(|lost| say(format!("{} reconnects: {}", lost.stream, lost.reason.code)));
     // Ctrl+C or the time limit drops the stream, which ends it.
     if let Some(Ok(result)) = stop.or(tokio::time::timeout(limit, read(events))).await {
         result?;
     }
-    println!("stream ended");
+    say("stream ended");
     Ok(())
 }
 

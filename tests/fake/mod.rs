@@ -41,10 +41,16 @@ pub struct State {
     pub fail_all: Option<Code>,
     pub connect_failures: u32,
     pub connect_refusals: u32,
+    /// The next Connect takes effect at once, and answers after this.
+    pub connect_delay: Duration,
+    pub connection_in_use: bool,
     pub disconnect_delay: Duration,
     /// Events the next stream sends at once: for OnQuotes pairs of symbol and bid, for OnAccount a number.
     pub quote_burst: Vec<(&'static str, &'static str)>,
     pub account_burst: u64,
+    /// Quotes that follow the burst a little later.
+    pub quote_rounds: Vec<(&'static str, &'static str)>,
+    pub positions_delay: Duration,
     pub no_connection: bool,
     /// The id a trial connection gets whatever was asked for.
     pub own_connection_id: Option<&'static str>,
@@ -239,7 +245,18 @@ impl Connection for Fake {
         if request.grant_id != "grant-1" {
             return Err(Status::not_found("GRANT_NOT_FOUND: sign in again"));
         }
+        let delay = std::mem::take(&mut self.state().connect_delay);
+        if !delay.is_zero() {
+            let id = asked.clone();
+            let account = request.account_id.clone();
+            self.state().accounts.insert(id, account);
+            self.started.notify_one();
+            tokio::time::sleep(delay).await;
+        }
         let mut s = self.state();
+        if s.connection_in_use {
+            return Err(Status::already_exists("CONNECTION_ID_IN_USE: another"));
+        }
         if s.connect_refusals > 0 {
             s.connect_refusals -= 1;
             return Err(Status::resource_exhausted("AUTHORITY_BUSY: wait"));
@@ -264,8 +281,10 @@ impl Connection for Fake {
     async fn connect_by_token(&self, r: Request<Empty>) -> Reply<ConnectionReply> {
         let id = connection(&r);
         self.saw("ConnectByToken", r)?;
+        let account_id = self.state().accounts.get(&id).cloned();
         let data = ConnectionData {
             id,
+            account_id: account_id.unwrap_or_default(),
             ..Default::default()
         };
         Ok(Response::new(ConnectionReply { data: Some(data) }))
@@ -274,8 +293,10 @@ impl Connection for Fake {
     async fn reconnect(&self, r: Request<ReconnectRequest>) -> Reply<ReconnectReply> {
         let id = connection(&r);
         let request = self.saw("Reconnect", r)?;
+        let account_id = self.state().accounts.get(&id).cloned();
         let data = ReconnectData {
             id,
+            account_id: account_id.unwrap_or_default(),
             link_was_recreated: request.force_reconnection(),
             ..Default::default()
         };
@@ -315,6 +336,8 @@ impl AccountHelper for Fake {
 
     async fn opened_orders(&self, r: Request<Empty>) -> Reply<Snapshot> {
         self.saw("OpenedOrders", r)?;
+        let delay = self.state().positions_delay;
+        tokio::time::sleep(delay).await;
         Ok(Response::new(Snapshot {
             positions: self.state().positions.clone(),
             ..Default::default()
@@ -493,11 +516,18 @@ impl SubscriptionService for Fake {
                 }),
                 ..Default::default()
             };
-            let events: Vec<_> = burst.into_iter().enumerate().map(event).map(Ok).collect();
+            let events = |list: Vec<_>| -> Vec<_> {
+                list.into_iter().enumerate().map(event).map(Ok).collect()
+            };
+            let later = std::mem::take(&mut self.state().quote_rounds);
+            let wait = futures_util::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            });
+            let later = events(later);
+            let later = wait.flat_map(move |()| tokio_stream::iter(later.clone()));
             let open = futures_util::stream::pending();
-            return Ok(Response::new(Box::pin(
-                tokio_stream::iter(events).chain(open),
-            )));
+            let all = tokio_stream::iter(events(burst)).chain(later).chain(open);
+            return Ok(Response::new(Box::pin(all)));
         }
         let quote = Quote {
             symbol_id: request.symbol_ids[0].clone(),
@@ -628,9 +658,13 @@ pub fn start() -> (Fake, Server) {
             fail_all: None,
             connect_failures: 0,
             connect_refusals: 0,
+            connect_delay: Duration::ZERO,
+            connection_in_use: false,
             disconnect_delay: Duration::ZERO,
             quote_burst: Vec::new(),
             account_burst: 0,
+            quote_rounds: Vec::new(),
+            positions_delay: Duration::ZERO,
             no_connection: false,
             own_connection_id: None,
             trade_failure: None,
@@ -708,6 +742,12 @@ pub enum Wire {
     Insecure,
     /// The whole connection is told to go away with ENHANCE_YOUR_CALM.
     GoAwayCalm,
+    /// Answer headers that are too big to read.
+    BigHeaders,
+    /// A sign-in page of a proxy.
+    Unauthorized,
+    /// A page that is not there.
+    NotFound,
 }
 
 /// A bare HTTP/2 server that loses every answer. It records the path of each request it got.
@@ -746,6 +786,8 @@ fn answer(wire: Wire, mut respond: h2::server::SendResponse<Bytes>) {
     let (status, content) = match wire {
         Wire::BadGateway => (502, "text/html"),
         Wire::Forbidden => (403, "text/html"),
+        Wire::Unauthorized => (401, "text/html"),
+        Wire::NotFound => (404, "text/html"),
         Wire::Redirect => (307, "text/html"),
         _ => (200, "application/grpc"),
     };
@@ -753,6 +795,10 @@ fn answer(wire: Wire, mut respond: h2::server::SendResponse<Bytes>) {
         .status(status)
         .header("content-type", content)
         .header("location", "/stolen")
+        .header(
+            "x-big",
+            "x".repeat(if wire == Wire::BigHeaders { 40_000 } else { 1 }),
+        )
         .body(())
         .unwrap();
     let mut stream = respond.send_response(head, false).unwrap();

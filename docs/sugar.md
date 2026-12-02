@@ -18,7 +18,8 @@ match &fill.position {
 | `buy_limit`, `sell_limit`, `buy_stop`, `sell_stop` | `(symbol, units, price, stop_loss, take_profit)` |
 | `protect(position_id, stop_loss, take_profit)` | `None` leaves a value as it is |
 | `clear_protection(position_id, stop_loss, take_profit)` | removes the ones that are `true` |
-| `close(position_id, units)` | closes a position, or part of it; with `None` it first reads the size of the position |
+| `close_units(position_id, units)` | closes so many units of a position |
+| `close(position_id)` | closes ALL units of a position; it first reads the size |
 | `close_all(symbol)` | closes positions one after another and reports each of them |
 
 A refused trade is not an error. It comes back as a command with the state `REJECTED` and an `error_code`.
@@ -37,7 +38,17 @@ A netting account keeps one position per symbol, so an order changes the one you
 | `fill.filled` | the units this order added. `None`: nobody can tell, for example when the order went against the position |
 | `fill.quantity()` | the whole size, with the older units |
 
-Close only what you bought: `sugar.close(&position.id, fill.filled)`. `close(id, None)` and `close_all` close everything, also older units.
+Close only what you bought, and only when you know how much that is. `close` and `close_all` close everything, also older units.
+
+```rust
+let fill = sugar.buy_market_and_wait("EURUSD", 1000).await?;
+if let (Some(position), Some(units)) = (&fill.position, fill.filled) {
+    sugar.close_units(&position.id, units).await?;
+} else {
+    println!("nobody can tell what this order did: check the account");
+}
+```
+
 After an error in the helper you get `TradeOutcomeUnknown` with the request id. If you drop it, the trade is in `take_dropped_trades()`.
 
 ## close_all
