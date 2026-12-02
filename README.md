@@ -17,10 +17,11 @@ Read accounts, stream prices and trade on TradeLocker from Rust. You talk to the
 
 Rust 1.88 or newer. The crate is not on crates.io. Add it from this repository:
 
-```toml
-[dependencies]
-metarpc-tradelocker = { git = "https://github.com/MetaRPC/RustTradeLocker.git" }
-tokio = { version = "1", features = ["full"] }
+```bash
+cargo new my-bot
+cd my-bot
+cargo add metarpc-tradelocker --git https://github.com/MetaRPC/RustTradeLocker.git
+cargo add tokio --features full
 ```
 
 You need a C compiler, because the TLS library `ring` has some C code: `gcc` or `clang` on Linux and macOS, the MSVC build tools or
@@ -40,7 +41,10 @@ async fn main() -> Result<()> {
     let guard = account.disconnect_guard(); // disconnects also after a panic
     let result = tokio::select! {
         result = read_account(&account) => result,
-        _ = tokio::signal::ctrl_c() => Err("stopped".into()),
+        _ = tokio::signal::ctrl_c() => {
+            println!("stopped");
+            Ok(())
+        }
     };
     for failed in guard.finish().await {
         eprintln!("still open and billed: {} {}", failed.connection_id, failed.error);
@@ -104,6 +108,11 @@ Ctrl+C. Once tokio has caught a signal, a second one does not kill the clean-up.
 | before the buy | sends nothing, disconnects |
 | after the buy | tries once to close the position, then disconnects |
 | something goes wrong after the buy | prints `WARNING: position <id> may still be open` |
+| the answer of the buy is lost, or names no position | prints the warning and touches nothing: a new position can belong to another program |
+| the window is closed (Windows) | prints the warnings first, then sends the close, and disconnects when the close is answered or 2 seconds after it was sent |
+
+Windows ends a program about 5 seconds after its window was closed. The trading example uses 4 of them. When the broker or the network is
+slower than that, the position and the connection stay open. Only the warnings are certain. Ctrl+C has no such limit.
 
 `kill -9`, a power cut and `std::process::exit` cannot be caught. With `panic = "abort"` in your Cargo.toml nothing is cleaned up after a
 panic. `println!` panics when nobody reads the output any more (`| head`, a closed terminal): the examples print with a function that does not.
@@ -125,7 +134,8 @@ panic. `println!` panics when nobody reads the output any more (`| head`, a clos
 - **A trade you drop is remembered.** A timeout or an aborted task drops the future, and then it cannot return an error. Ask `account.take_dropped_trades()`.
 - **The first answer is often `SUBMITTED`.** The result is not known yet. `wait_for_result` asks until there is one.
 - **`COMPLETED` means the processing finished, not that everything was filled.** `buy_market_and_wait` gives you the real position.
-- **A netting account adds an order to your older position.** `fill.existed_before` and `fill.filled` tell you. Close only the units you bought: `close_units`. `close` closes everything.
+- **Only the position that the command names is yours.** Without that, `fill.position` is `None`, and `fill.candidates` holds what is new or has changed. The same size proves nothing.
+- **A netting account adds an order to your older position, or closes it.** `fill.existed_before`, `fill.filled` and `fill.older_changed` tell you. Close only the units you bought: `close_units`. `close` closes everything.
 - A command can also come back as `EXECUTION_UNKNOWN`. It is neither success nor failure.
 - A refused trade is not an error. It comes back as a command with the state `REJECTED` and an `error_code`.
 - **Every call stays on the connection that was in use when you made it.** Connecting another account never moves an order or a stream.

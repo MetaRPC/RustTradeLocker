@@ -4,10 +4,11 @@
 
 Rust 1.88 or newer. The crate is not on crates.io. Add it from the repository:
 
-```toml
-[dependencies]
-metarpc-tradelocker = { git = "https://github.com/MetaRPC/RustTradeLocker.git" }
-tokio = { version = "1", features = ["full"] }
+```bash
+cargo new my-bot
+cd my-bot
+cargo add metarpc-tradelocker --git https://github.com/MetaRPC/RustTradeLocker.git
+cargo add tokio --features full
 ```
 
 You need a C compiler for the TLS library `ring`. You do not need `protoc`.
@@ -91,7 +92,7 @@ for failed in guard.finish().await {
 | What happens | What you need |
 | :-- | :-- |
 | normal end, or an error | `guard.finish()` or `disconnect_all()` |
-| panic, aborted task, runtime shut down | the guard: dropping it disconnects everything at once, blocks the thread for about 10 seconds at most, and warns on stderr when something stays open |
+| panic, aborted task, runtime shut down | the guard: dropping it disconnects everything at once, blocks the thread for about 10 seconds at most (longer while a connect is still unclear), and warns on stderr when something stays open |
 | Ctrl+C, SIGTERM, SIGHUP (the terminal closes) | catch it with `tokio::signal`. Without that the process ends and nothing is closed |
 | a broken output pipe (`| head`) | `println!` panics then. Write with `writeln!` and ignore the error, so that your clean-up goes on |
 | `panic = "abort"`, a guard in a `static` | nothing helps: do not do this |
@@ -100,6 +101,11 @@ for failed in guard.finish().await {
 `disconnect_all()` tries every connection of `connection_ids()` and the one in use, all at the same time. It counts one that is already gone as
 closed, and returns the ones that failed.
 A disconnect takes 10 seconds at most. Once it has started, dropping its future does not take it back.
+
+The same goes for `connect`: once it is sent, dropping its future (`select!`, `timeout`, an aborted task) does not stop it, because the
+connection may be open already. A disconnect waits for a running connect of the same id, at most until the time limit of that connect. When a
+connect got no clear answer, the connection can still open a little later. So `TERMINAL_INSTANCE_NOT_FOUND` counts as closed only when it
+has stayed the answer for 5 seconds. Until then the id stays in `connection_ids()`.
 
 ## Runtimes
 

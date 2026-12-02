@@ -12,11 +12,20 @@
 use std::error::Error;
 use std::future::Future;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use metarpc_tradelocker::proto::ProviderAccount;
 use metarpc_tradelocker::TradeLockerAccount;
 use tokio::sync::watch;
+
+/// Windows ends a program about 5 seconds after its window was closed. The clean-up must be over before.
+const AFTER_WINDOW_CLOSED: Duration = Duration::from_secs(4);
+/// The close of the position goes first. The disconnect waits for its answer, but not longer than this: a disconnect that overtakes a close,
+/// which can wait behind another trade, makes the service refuse the close.
+const WAIT_FOR_ANSWER: Duration = Duration::from_secs(2);
+/// The disconnect is sent at this time at the latest, whatever became of the close.
+const LAST_DISCONNECT: Duration = Duration::from_millis(3400);
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -34,24 +43,52 @@ pub fn complain(line: impl AsRef<str>) {
     let _ = writeln!(std::io::stderr(), "{}", line.as_ref());
 }
 
+/// How far the order that closes the position is.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Closing {
+    NotSent,
+    Sent,
+    /// Answered, or there is nothing to close.
+    Over,
+}
+
 /// Tells an example to stop. Cloning it is cheap.
 #[derive(Clone)]
-pub struct Stop(Arc<watch::Sender<bool>>);
+pub struct Stop(Arc<Inner>);
+
+struct Inner {
+    stop: watch::Sender<bool>,
+    /// The window is closed: there are only a few seconds left.
+    window_closed: watch::Sender<bool>,
+    /// What may be open at the broker, for the warning.
+    open: Mutex<Option<String>>,
+    close: watch::Sender<Closing>,
+}
 
 impl Stop {
-    /// Nothing sets this one but [`Stop::now`].
+    /// Nothing sets this one but [`Stop::now`] and [`Stop::window_closed`].
     pub fn by_hand() -> Self {
-        Stop(Arc::new(watch::Sender::new(false)))
+        Stop(Arc::new(Inner {
+            stop: watch::Sender::new(false),
+            window_closed: watch::Sender::new(false),
+            open: Mutex::new(None),
+            close: watch::Sender::new(Closing::NotSent),
+        }))
     }
 
-    /// Set by Ctrl+C, by SIGTERM and SIGHUP (Unix: the terminal closes), by Ctrl+Break and by closing the window (Windows). It listens until the program ends, so a second Ctrl+C does not kill the clean-up.
+    /// Set by Ctrl+C, by SIGTERM and SIGHUP (Unix: the terminal closes), by Ctrl+Break and by closing the window (Windows, which then
+    /// leaves about 5 seconds). It listens until the program ends, so a second Ctrl+C does not kill the clean-up.
     pub fn on_signals() -> Self {
         let stop = Stop::by_hand();
         let on_signal = stop.clone();
         tokio::spawn(async move {
             loop {
-                if signal().await.is_err() {
+                let Ok(window_closed) = signal().await else {
                     return;
+                };
+                if window_closed {
+                    on_signal.window_closed(); // it prints the warnings first
+                    continue;
                 }
                 complain("Stopping. Please wait for the clean-up.");
                 on_signal.now();
@@ -62,16 +99,56 @@ impl Stop {
 
     /// Stops.
     pub fn now(&self) {
-        self.0.send_replace(true);
+        self.0.stop.send_replace(true);
+    }
+
+    /// Only a few seconds are left. [`connected`] first prints the warnings and stops everything after that.
+    pub fn window_closed(&self) {
+        self.0.window_closed.send_replace(true);
     }
 
     pub fn is_set(&self) -> bool {
-        *self.0.borrow()
+        *self.0.stop.borrow()
     }
 
     /// Waits until it is set.
     pub async fn wait(&self) {
-        let _ = self.0.subscribe().wait_for(|set| *set).await;
+        let _ = self.0.stop.subscribe().wait_for(|set| *set).await;
+    }
+
+    async fn no_window(&self) {
+        let mut closed = self.0.window_closed.subscribe();
+        let _ = closed.wait_for(|closed| *closed).await;
+    }
+
+    /// What may be open at the broker from now on, for the warning. `None` means nothing.
+    pub fn may_be_open(&self, what: Option<String>) {
+        *self.open() = what;
+    }
+
+    fn open(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.0.open.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The order that closes the position is sent now.
+    pub fn close_is_sent(&self) {
+        self.0.close.send_replace(Closing::Sent);
+    }
+
+    /// The close is answered, or there is nothing to close.
+    pub fn close_is_over(&self) {
+        self.0.close.send_replace(Closing::Over);
+    }
+
+    /// Waits until a disconnect cannot hurt the close any more, or must not wait longer.
+    async fn close_comes_first(&self) {
+        let mut close = self.0.close.subscribe();
+        let wait = async {
+            let _ = close.wait_for(|close| *close >= Closing::Sent).await;
+            let answer = close.wait_for(|close| *close == Closing::Over);
+            let _ = tokio::time::timeout(WAIT_FOR_ANSWER, answer).await;
+        };
+        let _ = tokio::time::timeout(LAST_DISCONNECT, wait).await;
     }
 
     /// Does the work unless it is told to stop first. The work is dropped then.
@@ -84,26 +161,28 @@ impl Stop {
     }
 }
 
+/// Waits for a signal. `true` means that the window was closed and only seconds are left (Windows).
 #[cfg(unix)]
-async fn signal() -> std::io::Result<()> {
+async fn signal() -> std::io::Result<bool> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hang_up = signal(SignalKind::hangup())?;
     tokio::select! {
-        result = tokio::signal::ctrl_c() => result,
-        _ = terminate.recv() => Ok(()),
-        _ = hang_up.recv() => Ok(()),
+        result = tokio::signal::ctrl_c() => result.map(|()| false),
+        _ = terminate.recv() => Ok(false),
+        _ = hang_up.recv() => Ok(false),
     }
 }
 
+/// Waits for a signal. `true` means that the window was closed and only seconds are left.
 #[cfg(windows)]
-async fn signal() -> std::io::Result<()> {
+async fn signal() -> std::io::Result<bool> {
     use tokio::signal::windows::{ctrl_break, ctrl_close};
     let (mut brk, mut close) = (ctrl_break()?, ctrl_close()?);
     tokio::select! {
-        result = tokio::signal::ctrl_c() => result,
-        _ = brk.recv() => Ok(()),
-        _ = close.recv() => Ok(()),
+        result = tokio::signal::ctrl_c() => result.map(|()| false),
+        _ = brk.recv() => Ok(false),
+        _ = close.recv() => Ok(true),
     }
 }
 
@@ -169,25 +248,58 @@ pub async fn connected(
 ) -> Result<()> {
     // Disconnects also when this task panics or is aborted.
     let guard = account.disconnect_guard();
-    let result = match stop.or(sign_in_and_choose(account)).await {
-        None => Err("Stopped before anything was connected.".into()),
-        Some(Err(error)) => Err(error),
-        // A connect is never broken off: its answer names the connection to close.
-        Some(Ok(chosen)) => match account.connect(chosen.account_id).await {
-            Err(error) => Err(error.into()),
-            Ok(_) if stop.is_set() => Err("Stopped.".into()),
-            Ok(_) => run(account, stop).await,
-        },
+    let work = async {
+        let result: Result<()> = match stop.or(sign_in_and_choose(account)).await {
+            None => Err("Stopped before anything was connected.".into()),
+            Some(Err(error)) => Err(error),
+            // A connect is never broken off: its answer names the connection to close.
+            Some(Ok(chosen)) => match account.connect(chosen.account_id).await {
+                Err(error) => Err(error.into()),
+                Ok(_) if stop.is_set() => Err("Stopped.".into()),
+                Ok(_) => run(account, stop).await,
+            },
+        };
+        stop.close_is_over(); // nothing more will be closed
+                              // Also when the answer of connect was lost: that connection may be open and billed.
+        for failed in guard.finish().await {
+            let id = &failed.connection_id;
+            let error = &failed.error;
+            complain(format!(
+                "WARNING: connection {id} may still be open and billed: {error}"
+            ));
+        }
+        result
     };
-    // Also when the answer of connect was lost: that connection may be open and billed.
-    for failed in guard.finish().await {
-        let id = &failed.connection_id;
-        let error = &failed.error;
+    let mut work = Box::pin(work);
+    tokio::select! {
+        result = &mut work => return result,
+        () = stop.no_window() => {}
+    }
+    // Only seconds are left. First say what may stay open, then send the close, then disconnect.
+    let warning = stop.open().clone();
+    if let Some(what) = &warning {
+        complain(format!("WARNING: {what}. Check your account."));
+    }
+    for id in account.connection_ids() {
         complain(format!(
-            "WARNING: connection {id} may still be open and billed: {error}"
+            "WARNING: connection {id} may still be open and billed."
         ));
     }
-    result
+    stop.now();
+    let disconnect = async {
+        if warning.is_some() {
+            stop.close_comes_first().await;
+        }
+        account.disconnect_all().await
+    };
+    let both = async { tokio::join!(&mut work, disconnect).0 };
+    match tokio::time::timeout(AFTER_WINDOW_CLOSED, both).await {
+        Ok(result) => result,
+        Err(_) => {
+            std::mem::forget(work); // dropping it would wait for the disconnect again
+            Err("There was no time to wait for the answers: see the warnings above.".into())
+        }
+    }
 }
 
 /// What every example's `main` does.

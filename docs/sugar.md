@@ -24,8 +24,9 @@ match &fill.position {
 
 A refused trade is not an error. It comes back as a command with the state `REJECTED` and an `error_code`.
 
-The position of `buy_market_and_wait` is found by its id, or else as the only position of this symbol that is new or has changed. If
-several changed at once, it says `None`, because nobody can tell which one is yours.
+The position of `buy_market_and_wait` is the one that the command names. When it names none, `fill.position` and `fill.filled` are `None`,
+and `fill.candidates` holds the positions of this symbol that are new or have changed. They can belong to another trade, also when the size is
+the same, so never close one of them without looking.
 
 ## Netting accounts
 
@@ -35,7 +36,8 @@ A netting account keeps one position per symbol, so an order changes the one you
 | :-- | :-- |
 | `fill.position` | the position as it is now |
 | `fill.existed_before` | it was there before this order. Do not change its stop loss |
-| `fill.filled` | the units this order added. `None`: nobody can tell, for example when the order went against the position |
+| `fill.filled` | the units this order added. `None`: nobody can tell, for example when the order went against the position, or when more was added than it ordered |
+| `fill.older_changed` | older positions of this symbol that are gone, smaller or turned around now. Nobody can tell whether this order did that |
 | `fill.quantity()` | the whole size, with the older units |
 
 Close only what you bought, and only when you know how much that is. `close` and `close_all` close everything, also older units.

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use rust_decimal::Decimal;
 use tonic::Code;
 
-use super::account::{request_id, SentCommand, TradeLockerAccount, Where};
+use super::account::{canonical, request_id, SentCommand, TradeLockerAccount, Where};
 use crate::helpers::error::{ApiException, Error, Result, TradeOutcomeUnknown};
 use crate::helpers::values::{above_zero, dec, to_decimal};
 use crate::proto::{
@@ -133,14 +133,30 @@ pub struct OrderOptions {
 pub struct Fill {
     /// The last state of the command. `COMPLETED` means that the processing finished, not that the order was filled.
     pub command: SentCommand,
-    /// The position. Its quantity is what is really there now. `None` means that no position was found. Unless the command was rejected,
-    /// look at your open positions before you decide anything.
+    /// The position this order opened or changed: only the one that the command names. Its quantity is what is really there now.
+    /// `None` means that nobody can tell. Unless the command was rejected, look at [`candidates`](Self::candidates) and at your open
+    /// positions before you decide anything.
     pub position: Option<Position>,
     /// The position was there before this order (a netting account). Then it also holds units that this order did not buy: do not change
     /// its stop loss, and close only [`filled`](Self::filled) units.
     pub existed_before: bool,
-    /// The units this order added. `None` means that nobody can tell, for example because the order went against an older position.
+    /// The units this order added. `None` means that nobody can tell, for example because the order went against an older position, or
+    /// because more units were added than it ordered.
     pub filled: Option<Decimal>,
+    /// Filled when the command names no position: the positions of this symbol that are new or have changed. Another trade may have done
+    /// that, also when the size is the same. Never close or change one of them without looking.
+    pub candidates: Vec<Position>,
+    /// The positions of this symbol that were there before and are gone, smaller or turned around now, as they were before. This order may
+    /// have done that (a netting account), or something else.
+    pub older_changed: Vec<Position>,
+}
+
+/// The positions after an order.
+#[derive(Default)]
+struct Found {
+    own: Option<Position>,
+    candidates: Vec<Position>,
+    older_changed: Vec<Position>,
 }
 
 impl Fill {
@@ -154,17 +170,20 @@ impl Fill {
 
     fn new(
         command: SentCommand,
-        found: Option<Position>,
+        found: Found,
         before: &[Position],
         side: Side,
+        ordered: Option<Decimal>,
     ) -> Result<Self> {
         let mut fill = Fill {
             command,
             position: None,
             existed_before: false,
             filled: None,
+            candidates: found.candidates,
+            older_changed: found.older_changed,
         };
-        let Some(position) = found else {
+        let Some(position) = found.own else {
             return Ok(fill);
         };
         let older = before.iter().find(|p| p.id == position.id);
@@ -176,7 +195,10 @@ impl Fill {
             None => Some(Decimal::ZERO),
         };
         if let (Some(now), Some(was), true) = (now, was, position.side == side.as_str()) {
-            fill.filled = now.checked_sub(was).filter(|units| *units > Decimal::ZERO);
+            let possible = |units: &Decimal| {
+                *units > Decimal::ZERO && ordered.is_none_or(|most| *units <= most)
+            };
+            fill.filled = now.checked_sub(was).filter(possible);
         }
         fill.position = Some(position);
         Ok(fill)
@@ -216,6 +238,7 @@ impl PreparedOrder {
         Box::pin(async move {
             let id = request.client_request_id.clone();
             let symbol_id = request.symbol_id.clone();
+            let ordered = to_decimal(&request.quantity)?;
             let sent = here.account.order_send(request).await?;
             let mut waiting = Waiting {
                 account: &here.account,
@@ -226,7 +249,9 @@ impl PreparedOrder {
                 ),
                 done: false,
             };
-            let result = here.find_fill(sent, &before, &symbol_id, side).await;
+            let result = here
+                .find_fill(sent, &before, &symbol_id, side, ordered)
+                .await;
             waiting.done = true;
             // The order was sent, so every error leaves its result open.
             result.map_err(|error| match error {
@@ -235,6 +260,28 @@ impl PreparedOrder {
             })
         })
     }
+}
+
+/// The position that a command names.
+fn position_id(command: &Command) -> Option<&str> {
+    let confirmed = command.confirmed_position.as_ref().map(|p| p.id.as_str());
+    let ids = [Some(command.position_id.as_str()), confirmed];
+    ids.into_iter().flatten().find(|id| !id.is_empty())
+}
+
+/// The positions of a symbol that are gone, smaller or turned around.
+fn smaller(before: &[Position], now: &[Position], symbol_id: &str) -> Result<Vec<Position>> {
+    let mut found = Vec::new();
+    for old in before.iter().filter(|p| p.symbol_id == symbol_id) {
+        let less = match now.iter().find(|p| p.id == old.id) {
+            Some(p) => p.side != old.side || to_decimal(&p.quantity)? < to_decimal(&old.quantity)?,
+            None => true,
+        };
+        if less {
+            found.push(old.clone());
+        }
+    }
+    Ok(found)
 }
 
 /// The trade is as unknown as before. The error says why nobody could tell.
@@ -553,7 +600,8 @@ impl TradeLockerService {
     /// is the error [`TradeOutcomeUnknown`] with the request id. When you drop the future after the order was sent, the trade is in
     /// [`take_dropped_trades`](TradeLockerAccount::take_dropped_trades). `options.price` must be `None`.
     ///
-    /// A netting account can add the order to an older position: look at [`Fill::existed_before`] and [`Fill::filled`].
+    /// A position is this order's only when the command names it. A netting account can add the order to an older position, or close one:
+    /// look at [`Fill::existed_before`], [`Fill::filled`] and [`Fill::older_changed`].
     ///
     /// It reads the symbol and the positions before it sends. When you may still want to stop in that time, use
     /// [`prepare_order`](Self::prepare_order).
@@ -601,53 +649,58 @@ impl TradeLockerService {
         before: &[Position],
         symbol_id: &str,
         side: Side,
+        ordered: Option<Decimal>,
     ) -> Result<Fill> {
         let command = self.wait_for_result(&sent).await?;
+        // Every answer of this command can name its position.
+        let id = [&command, &sent].into_iter().find_map(|c| position_id(c));
         let found = self
-            .find_position(&command, before, symbol_id, side)
+            .find_position(&command, id, before, symbol_id, side)
             .await?;
-        Fill::new(command, found, before, side)
+        Fill::new(command, found, before, side, ordered)
     }
 
-    /// The position of a market order: by its id, else the only one of this symbol that is new or has changed.
+    /// The position of a market order: only the one that the command names. Another trade can have the same symbol, side and size.
     async fn find_position(
         &self,
         command: &Command,
+        id: Option<&str>,
         before: &[Position],
         symbol_id: &str,
         side: Side,
-    ) -> Result<Option<Position>> {
+    ) -> Result<Found> {
         if matches!(
             command.state(),
             CommandState::Rejected | CommandState::ExpiredBeforeDispatch
         ) {
-            return Ok(None);
+            return Ok(Found::default());
         }
         let is_changed = |p: &Position| match before.iter().find(|b| b.id == p.id) {
             Some(b) => p.symbol_id == symbol_id && (b.quantity != p.quantity || b.side != p.side),
             None => p.symbol_id == symbol_id && p.side == side.as_str(),
         };
+        let mut found = Found::default();
         // The list can be a moment behind the command.
         let end = Instant::now() + Duration::from_secs(5);
         loop {
             match self.positions(None).await {
-                Ok(now) if !command.position_id.is_empty() => {
-                    let mut now = now.into_iter();
-                    if let Some(found) = now.find(|p| p.id == command.position_id) {
-                        return Ok(Some(found));
-                    }
-                }
                 Ok(now) => {
-                    let mut changed: Vec<Position> = now.into_iter().filter(is_changed).collect();
-                    if changed.len() == 1 {
-                        return Ok(changed.pop());
+                    found.own = now.iter().find(|p| Some(p.id.as_str()) == id).cloned();
+                    found.older_changed = smaller(before, &now, symbol_id)?;
+                    found.candidates = match id {
+                        Some(_) => Vec::new(),
+                        None => now.into_iter().filter(is_changed).collect(),
+                    };
+                    let seen = !found.candidates.is_empty() || !found.older_changed.is_empty();
+                    if found.own.is_some() || (id.is_none() && seen) {
+                        return Ok(found);
                     }
                 }
                 Err(e) if e.is_passing() => {}
                 Err(e) => return Err(e),
             }
             if Instant::now() >= end {
-                return Ok(None);
+                return Ok(found);
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -710,6 +763,7 @@ impl TradeLockerService {
         timeout: Duration,
     ) -> impl Future<Output = Result<Option<SentCommand>>> + Send + 'static {
         let Unresolved { mut lost, last } = trade;
+        lost.connection_id = canonical(&lost.connection_id);
         let (operation, id) = (lost.operation.as_str(), lost.client_request_id.as_str());
         let place = match self.account.where_sent(operation, id, &lost.connection_id) {
             Where::At(account, resting) => Some((*account, resting)),

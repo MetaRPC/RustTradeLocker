@@ -18,20 +18,36 @@ const SYMBOL: &str = "EURUSD";
 /// Says that a position may be open, on EVERY way out of this example (also a panic), until it is confirmed closed.
 struct MayBeOpen<'a> {
     say: &'a dyn Fn(String),
-    position: Option<String>,
+    stop: &'a Stop,
+    what: String,
     closed: bool,
+}
+
+impl<'a> MayBeOpen<'a> {
+    fn new(say: &'a dyn Fn(String), stop: &'a Stop) -> Self {
+        let mut open = MayBeOpen {
+            say,
+            stop,
+            what: String::new(),
+            closed: false,
+        };
+        open.is("a position may be open".to_string());
+        open
+    }
+
+    fn is(&mut self, what: String) {
+        self.stop.may_be_open(Some(what.clone()));
+        self.what = what;
+    }
 }
 
 impl Drop for MayBeOpen<'_> {
     fn drop(&mut self) {
         if self.closed {
+            self.stop.may_be_open(None);
             return;
         }
-        let which = match &self.position {
-            Some(id) => format!("position {id} may still be open"),
-            None => "a position may be open".to_string(),
-        };
-        (self.say)(format!("WARNING: {which}. Check your account."));
+        (self.say)(format!("WARNING: {}. Check your account.", self.what));
     }
 }
 
@@ -51,8 +67,17 @@ async fn protect(sugar: &TradeLockerSugar, position: &Position) -> Result<Comman
 }
 
 /// Closes the units this order bought, once, and looks whether they are gone.
-async fn close(sugar: &TradeLockerSugar, position: &Position, units: Decimal) -> Result<bool> {
-    match sugar.close_units(&position.id, units).await {
+async fn close(
+    sugar: &TradeLockerSugar,
+    position: &Position,
+    units: Decimal,
+    stop: &Stop,
+) -> Result<bool> {
+    let close = sugar.close_units(&position.id, units);
+    stop.close_is_sent();
+    let answer = close.await;
+    stop.close_is_over();
+    match answer {
         Ok(sent) => {
             settle(sugar, sent).await?;
         }
@@ -96,16 +121,13 @@ async fn trade(sugar: &TradeLockerSugar, stop: &Stop, say: &dyn Fn(String)) -> c
         return Err("Stopped before the buy.".into());
     }
 
-    let mut open = MayBeOpen {
-        say,
-        position: None,
-        closed: false,
-    };
+    let mut open = MayBeOpen::new(say, stop);
     // It is sent now, and never broken off: its answer names the position.
     let fill = match order.send_and_wait().await {
         Ok(fill) => fill,
         Err(Error::TradeOutcomeUnknown(lost)) => {
-            // The answer was lost. Ask what happened. Never send the order again blindly.
+            // The answer was lost. Ask what happened. Never send the order again blindly, and touch no position: a new one can belong to
+            // another program.
             let found = sugar.service().resolve_outcome(&lost).await?;
             let state = found.map_or("no record", |c| c.state().as_str_name());
             say(format!("outcome of {}: {state}", lost.operation));
@@ -130,11 +152,18 @@ async fn trade(sugar: &TradeLockerSugar, stop: &Stop, say: &dyn Fn(String)) -> c
         return Ok(());
     }
     let Some(position) = &fill.position else {
-        return Err("No position was found.".into());
+        // Never guess: another program can have opened a position of the same size.
+        for other in fill.candidates.iter().chain(&fill.older_changed) {
+            say(format!(
+                "new or changed, but not proven to be yours: position {}",
+                other.id
+            ));
+        }
+        return Err("The command names no position. Nothing is closed.".into());
     };
-    open.position = Some(position.id.clone());
+    open.is(format!("position {} may still be open", position.id));
     let Some(units) = fill.filled.filter(|_| !fill.existed_before) else {
-        return Err("The order changed an older position. It is not touched.".into());
+        return Err("Nobody can tell which units are yours. The position is not touched.".into());
     };
     say(format!("position {} with {units} units", position.id));
 
@@ -145,7 +174,7 @@ async fn trade(sugar: &TradeLockerSugar, stop: &Stop, say: &dyn Fn(String)) -> c
         None => say("Stopped. Closing the position first.".to_string()),
     }
 
-    open.closed = close(sugar, position, units).await?;
+    open.closed = close(sugar, position, units, stop).await?;
     if !open.closed {
         return Err("The position was not confirmed closed.".into());
     }

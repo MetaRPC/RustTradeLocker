@@ -43,6 +43,10 @@ pub struct State {
     pub connect_refusals: u32,
     /// The next Connect takes effect at once, and answers after this.
     pub connect_delay: Duration,
+    /// The next Connect loses its answer, and takes effect this long after that.
+    pub opens_late: Option<Duration>,
+    /// "connect" for every Connect that came to its end, "disconnect" for every Disconnect that began.
+    pub order: Vec<&'static str>,
     pub connection_in_use: bool,
     pub disconnect_delay: Duration,
     /// Events the next stream sends at once: for OnQuotes pairs of symbol and bid, for OnAccount a number.
@@ -59,12 +63,18 @@ pub struct State {
     /// Failures of the next trades, one per trade.
     pub trade_script: VecDeque<Option<(Code, &'static str)>>,
     pub trade_delay: Duration,
+    /// A PositionModify keeps the account busy for this long, also when its caller goes away. A close waits behind it, and is refused when
+    /// its connection is closed by then.
+    pub modify_is_busy: Duration,
+    busy_until: Option<tokio::time::Instant>,
     pub trade_state: CommandState,
     pub trade_position_id: &'static str,
     /// States of the next GetCommand answers; then `command_state`.
     pub command_states: VecDeque<CommandState>,
     pub command_state: CommandState,
     pub command_position_id: &'static str,
+    /// The position that a command confirms.
+    pub confirmed_position: Option<Position>,
     pub command_missing: u32,
     pub command_missing_reason: &'static str,
     pub command_failures: VecDeque<(Code, &'static str)>,
@@ -167,7 +177,22 @@ impl Fake {
         self.note(operation, request);
         self.started.notify_one();
         let delay = self.state().trade_delay;
+        if operation == "PositionModify" {
+            let mut s = self.state();
+            s.busy_until = Some(tokio::time::Instant::now() + s.modify_is_busy);
+        }
         tokio::time::sleep(delay).await;
+        let busy = self.state().busy_until;
+        if let Some(until) = busy {
+            tokio::time::sleep_until(until).await;
+            let mut s = self.state();
+            if operation == "PositionClose" {
+                if s.closed.contains(&connection) {
+                    return Err(Status::not_found("TERMINAL_INSTANCE_NOT_FOUND: gone"));
+                }
+                s.order.push("close");
+            }
+        }
         let mut s = self.state();
         s.trades.insert(format!("{operation}:{id}"), connection);
         let failure = s.trade_script.pop_front().flatten();
@@ -194,6 +219,7 @@ impl Fake {
             operation: operation.into(),
             state: s.trade_state.into(),
             position_id: s.trade_position_id.into(),
+            confirmed_position: s.confirmed_position.clone(),
             order_id: "o9".into(),
             ..Default::default()
         }))
@@ -210,9 +236,22 @@ impl Fake {
     }
 }
 
+/// The connection id in the spelling of the service: lower case with dashes.
 fn connection<T>(request: &Request<T>) -> String {
     let id = request.metadata().get("id");
-    id.map_or(String::new(), |id| id.to_str().unwrap().to_string())
+    let id = id.map_or(String::new(), |id| id.to_str().unwrap().to_string());
+    let hex = id.replace('-', "").to_ascii_lowercase();
+    if hex.len() != 32 {
+        return id;
+    }
+    let parts = [
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..],
+    ];
+    parts.join("-")
 }
 
 fn decimal(text: &str) -> Option<DecimalValue> {
@@ -252,6 +291,17 @@ impl Connection for Fake {
             self.state().accounts.insert(id, account);
             self.started.notify_one();
             tokio::time::sleep(delay).await;
+        }
+        self.state().order.push("connect");
+        let late = self.state().opens_late.take();
+        if let Some(late) = late {
+            self.state().gone.push(asked.clone());
+            let fake = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(late).await;
+                fake.state().gone.retain(|id| *id != asked);
+            });
+            return Err(Status::unavailable("the answer was lost"));
         }
         let mut s = self.state();
         if s.connection_in_use {
@@ -306,6 +356,7 @@ impl Connection for Fake {
     async fn disconnect(&self, r: Request<Empty>) -> Reply<Empty> {
         let id = connection(&r);
         self.saw("Disconnect", r)?;
+        self.state().order.push("disconnect");
         self.started.notify_one();
         let delay = self.state().disconnect_delay;
         tokio::time::sleep(delay).await;
@@ -659,6 +710,8 @@ pub fn start() -> (Fake, Server) {
             connect_failures: 0,
             connect_refusals: 0,
             connect_delay: Duration::ZERO,
+            opens_late: None,
+            order: Vec::new(),
             connection_in_use: false,
             disconnect_delay: Duration::ZERO,
             quote_burst: Vec::new(),
@@ -671,11 +724,14 @@ pub fn start() -> (Fake, Server) {
             trade_detail: "",
             trade_script: VecDeque::new(),
             trade_delay: Duration::ZERO,
+            modify_is_busy: Duration::ZERO,
+            busy_until: None,
             trade_state: CommandState::Submitted,
             trade_position_id: "p9",
             command_states: VecDeque::new(),
             command_state: CommandState::Completed,
             command_position_id: "",
+            confirmed_position: None,
             command_missing: 0,
             command_missing_reason: "Command not found.",
             command_failures: VecDeque::new(),

@@ -7,7 +7,7 @@ Send the order, wait for the result, find the position, protect it, close it. Us
 ```rust
 let fill = sugar.buy_market_and_wait("EURUSD", 1000).await?;
 let Some(position) = &fill.position else {
-    println!("{}: no position was found. One may be open: check!", fill.command.state().as_str_name());
+    println!("{}: the command names no position. One may be open: check!", fill.command.state().as_str_name());
     return Ok(());
 };
 let units = fill.filled.filter(|_| !fill.existed_before).ok_or("the order changed an older position: do not touch it")?;

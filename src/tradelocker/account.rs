@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{FutureExt, StreamExt};
 use tokio::runtime::Handle;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tonic::metadata::AsciiMetadataValue;
 use tonic::{Code, Request, Response, Status, Streaming};
 
@@ -38,6 +38,9 @@ const SENT_TRADES_KEPT: usize = 2_000;
 const LONGEST_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a disconnect may take.
 const DISCONNECT_LIMIT: Duration = Duration::from_secs(10);
+/// After a Connect without a clear answer, "no such connection" must stay the answer for this long: that Connect can still take effect.
+const SETTLE_TIME: Duration = Duration::from_secs(5);
+const SETTLE_PAUSE: Duration = Duration::from_millis(500);
 /// How many waiting events a slow reader may skip at once.
 const MOST_SKIPPED: usize = 100_000;
 
@@ -105,6 +108,12 @@ struct Bound {
     /// Connects for another broker account that have no answer yet.
     being_reused: u32,
     closed: bool,
+    /// A call was sent on it after the last disconnect. So it may be open, also when this object did not open it.
+    used: bool,
+    /// A Connect got no clear answer. It can still take effect later.
+    unclear: bool,
+    /// The id the service opened instead of this one.
+    became: Option<String>,
 }
 
 /// Whether a connection id still has the broker account it had.
@@ -130,6 +139,8 @@ struct Inner {
     closed: watch::Sender<bool>,
     /// Changes when a connection id gets another broker account.
     reused: watch::Sender<u64>,
+    /// Changes when a Connect has ended.
+    connect_ended: watch::Sender<u64>,
 }
 
 /// The network channel. A new one gets a new number.
@@ -149,6 +160,8 @@ struct State {
     connection_ids: Vec<String>,
     /// Broker account id and connection id of every Connect without an answer so far.
     unanswered: HashMap<String, String>,
+    /// The id of every Connect that is running now.
+    connecting: Vec<String>,
     bound: HashMap<String, Bound>,
     dropped: Vec<TradeOutcomeUnknown>,
     sent: VecDeque<SentTrade>,
@@ -273,7 +286,11 @@ impl TradeLockerAccountBuilder {
         self
     }
 
-    /// A GUID of your own, to keep the same connection id on every run. The trial ignores it.
+    /// A GUID of your own, to keep the same connection id on every run. The trial ignores it. Every spelling of a GUID means the same:
+    /// the SDK uses lower case with dashes, as the service does.
+    ///
+    /// As soon as any call is sent with it, [`disconnect_all`](TradeLockerAccount::disconnect_all) closes it, also in a program that was
+    /// started again and did not connect.
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
         self
@@ -310,6 +327,7 @@ impl TradeLockerAccountBuilder {
             .to_string();
         let (secure, target) = parse_server(&grpc_server)?;
         let given_id = self.id.filter(|id| !id.is_empty());
+        let given_id = given_id.as_deref().map(canonical);
         if given_id.as_deref().is_some_and(|id| !is_guid(id)) {
             return Err(invalid("The connection id must be a GUID."));
         }
@@ -340,6 +358,7 @@ impl TradeLockerAccountBuilder {
                 link: Mutex::default(),
                 closed: watch::Sender::new(false),
                 reused: watch::Sender::new(0),
+                connect_ended: watch::Sender::new(0),
             }),
             fixed: None,
         })
@@ -393,7 +412,8 @@ impl TradeLockerAccount {
     /// The connections this object opened or confirmed ([`connect_by_token`](Self::connect_by_token)) and did not disconnect, oldest
     /// first. Each of them is billed.
     ///
-    /// It also holds the id of a [`connect`](Self::connect) whose answer was lost, because that connection may be open.
+    /// It also holds the id of a [`connect`](Self::connect) whose answer was lost, or that you broke off, because that connection may be
+    /// open.
     pub fn connection_ids(&self) -> Vec<String> {
         self.state().connection_ids.clone()
     }
@@ -402,7 +422,7 @@ impl TradeLockerAccount {
     ///
     /// When the same connection id is later used for another broker account, its calls return the error `CONNECTION_REUSED`.
     pub fn at_connection(&self, connection_id: impl Into<String>) -> Self {
-        let id = connection_id.into();
+        let id = canonical(&connection_id.into());
         let owner = self.state().bound.get(&id).map_or(0, |b| b.owner);
         TradeLockerAccount {
             inner: self.inner.clone(),
@@ -416,6 +436,10 @@ impl TradeLockerAccount {
             Some(_) => self.clone(),
             None => self.at_connection(self.id()),
         }
+    }
+
+    fn was_used(&self, id: &str) -> bool {
+        self.state().bound.get(id).is_some_and(|b| b.used)
     }
 
     /// Changes with every connect and disconnect of this id. What was read before is not valid any more.
@@ -503,6 +527,7 @@ impl TradeLockerAccount {
 
     /// Where to ask about a trade. An empty connection id means that the caller did not say.
     pub(crate) fn where_sent(&self, operation: &str, id: &str, connection_id: &str) -> Where {
+        let connection_id = canonical(connection_id);
         let found: Vec<SentTrade> = {
             let state = self.state();
             let fits = |t: &&SentTrade| {
@@ -572,6 +597,9 @@ impl TradeLockerAccount {
     /// GUID for each connection. When the answer of Connect is lost, calling this again for the same account uses the same GUID, so
     /// no second connection is opened. The trial chooses its own ids. An error of this call carries the id it tried
     /// ([`Error::connection_id`]).
+    ///
+    /// Once it is sent it goes on in the background, also when you drop the future, because the service may have opened the connection
+    /// already. The connection in use does not change then. [`disconnect_all`](Self::disconnect_all) waits for it and closes it.
     pub fn connect(
         &self,
         account_id: impl Into<String>,
@@ -595,45 +623,94 @@ impl TradeLockerAccount {
             account.channel()?;
             let deadline = account.deadline();
             let (id, created) = account.choose_connection_id(&request.account_id);
-            let call = rpc!(ConnectionClient.connect);
             let (grant_id, account_id) = (request.grant_id.clone(), request.account_id.clone());
-            // The service changes the account of the id before its answer is here, and the answer can be lost.
-            let mut reuse = account.start_reuse(&id, &account_id);
+            let was_used = account.was_used(&id); // a refused Connect uses nothing, and a lost one is remembered
             let sent = account.request(request, Some(&id))?;
-            let answer = account.attempt(sent, deadline, &call).await;
-            let data = match answer {
-                Ok(reply) => reply.data.filter(|d| !d.id.is_empty()),
-                Err(failed) => {
-                    if failed.is_refusal() {
-                        reuse.end(false);
-                        // A refusal is about this call. An id from before it can still be open.
-                        if created {
-                            account.state().forget_connection(&id);
-                        }
-                    }
-                    return Err(failed.into_error().at(&id));
+            let running = account.start_connect(&id, &account_id);
+            account.state().bound.entry(id.clone()).or_default().used = was_used;
+            let (answered, answer) = oneshot::channel();
+            let in_background = account.clone();
+            // In a thread and a runtime of its own: a Connect that was sent is never taken back, also when this future is dropped or its
+            // runtime ends. Disconnect waits for it.
+            let work = move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                let Ok(runtime) = runtime else { return };
+                let connect = in_background.connect_now(sent, deadline, running, created);
+                let _ = answered.send(runtime.block_on(connect));
+                runtime.shutdown_background();
+            };
+            let started = std::thread::Builder::new().spawn(work);
+            let data = match (started, answer.await) {
+                (Ok(_), Ok(data)) => data.map_err(|e| e.at(&id))?,
+                _ => {
+                    let text = "the connect did not finish";
+                    let error = ApiException::new("INTERNAL", text, Code::Internal);
+                    return Err(Error::from(error).at(&id));
                 }
             };
-            let Some(data) = data else {
-                let none = "the answer names no connection";
-                let error = ApiException::new("INTERNAL", none, Code::Internal);
-                return Err(Error::from(error).at(&id));
-            };
-            reuse.end(data.id == id); // the trial chooses its own
+            // Only for a caller who still waits: a late answer never changes the connection in use.
             let mut state = account.state();
             state.unanswered.retain(|_, unanswered| *unanswered != id);
-            if data.id != id && created {
-                state.forget_connection(&id);
-            }
-            state.remember_connection(&data.id);
-            let bound = state.bound.entry(data.id.clone()).or_default();
-            bound.account_id = Some(account_id);
-            bound.closed = false;
-            bound.generation += 1;
             state.grant_id = grant_id;
             state.id = data.id.clone();
             Ok(data)
         }
+    }
+
+    /// Sends Connect and remembers what it opened.
+    async fn connect_now(
+        &self,
+        sent: Request<ConnectRequest>,
+        deadline: Instant,
+        mut running: Connecting,
+        created: bool,
+    ) -> Result<ConnectionData> {
+        let call = rpc!(ConnectionClient.connect);
+        let answer = match Checked::new(self.inner.secure, &self.inner.target) {
+            Ok(own) => self.attempt_on(own, sent, deadline, &call).await,
+            Err(error) => Err(Failed::Here(error)),
+        };
+        let data = match answer {
+            Ok(mut reply) => {
+                if let Some(data) = &mut reply.data {
+                    data.id = canonical(&data.id);
+                }
+                reply.data.filter(|d| !d.id.is_empty())
+            }
+            Err(failed) => {
+                if failed.is_refusal() {
+                    running.refused();
+                    // A refusal is about this call. An id from before it can still be open.
+                    if created {
+                        self.state().forget_connection(&running.id);
+                    }
+                }
+                return Err(failed.into_error());
+            }
+        };
+        let Some(data) = data else {
+            let none = "the answer names no connection";
+            return Err(ApiException::new("INTERNAL", none, Code::Internal).into());
+        };
+        running.opened(&data.id);
+        let mut state = self.state();
+        if data.id != running.id {
+            // The trial chooses its own.
+            if created {
+                state.forget_connection(&running.id);
+            }
+            let tried = state.bound.entry(running.id.clone()).or_default();
+            tried.became = Some(data.id.clone());
+        }
+        state.remember_connection(&data.id);
+        let bound = state.bound.entry(data.id.clone()).or_default();
+        bound.account_id = Some(running.account_id.clone());
+        bound.closed = false;
+        bound.generation += 1;
+        drop(state); // before `running` ends, which needs it too
+        Ok(data)
     }
 
     /// Checks the connection named by [`id`](Self::id) without opening a new one.
@@ -676,10 +753,18 @@ impl TradeLockerAccount {
 
     /// Closes the connection in use and ends its billing. Open positions and orders stay at the broker. Not retried.
     ///
-    /// It takes 10 seconds at most. Once it has started it goes on in the background, also when you drop the future. When your whole task
-    /// can be aborted, use a [`disconnect_guard`](Self::disconnect_guard).
+    /// When nothing is in use because you broke off the [`connect`](Self::connect), it closes what that connect opened.
+    ///
+    /// It first waits for a connect that is still running, and then takes 10 seconds at most. After a connect without a clear answer it
+    /// takes up to 5 seconds more: until then `TERMINAL_INSTANCE_NOT_FOUND` can mean that the connection is not open *yet*.
+    /// Once it has started it goes on in the background, also when you drop the future. When your whole task can be aborted, use a
+    /// [`disconnect_guard`](Self::disconnect_guard).
     pub fn disconnect(&self) -> impl Future<Output = Result<()>> + Send + 'static {
-        self.disconnect_from(self.id())
+        let mut id = self.id();
+        if id.is_empty() {
+            id = self.connection_ids().pop().unwrap_or_default();
+        }
+        self.disconnect_from(id)
     }
 
     /// Closes one connection, for example one of [`connection_ids`](Self::connection_ids). Like [`disconnect`](Self::disconnect).
@@ -688,7 +773,7 @@ impl TradeLockerAccount {
         connection_id: impl Into<String>,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
         let account = self.clone();
-        let id = connection_id.into();
+        let id = canonical(&connection_id.into());
         async move {
             account.channel()?;
             // In a task of its own, so that dropping this future does not take it back.
@@ -703,51 +788,93 @@ impl TradeLockerAccount {
         }
     }
 
-    async fn disconnect_now(&self, id: String) -> Result<()> {
-        let deadline = Instant::now() + self.inner.call_timeout.min(DISCONNECT_LIMIT);
-        let request = self.request(Empty {}, Some(&id))?;
+    async fn disconnect_now(&self, tried: String) -> Result<()> {
+        self.connect_is_over(&tried).await;
+        let (id, unclear) = {
+            let state = self.state();
+            let known = state.bound.get(&tried);
+            let id = known.and_then(|b| b.became.clone()).unwrap_or(tried);
+            let unclear = state.bound.get(&id).is_some_and(|b| b.unclear);
+            (id, unclear)
+        };
+        let limit = self.inner.call_timeout.min(DISCONNECT_LIMIT);
+        let settle = if unclear { SETTLE_TIME } else { Duration::ZERO };
+        let deadline = Instant::now() + limit + settle;
         let call = rpc!(ConnectionClient.disconnect);
-        let answer = self.attempt(request, deadline, &call).await;
-        let answer = answer.map_err(|failed| failed.into_error().at(&id));
-        let gone = matches!(&answer, Err(e) if e.code() == "TERMINAL_INSTANCE_NOT_FOUND");
-        if answer.is_ok() || gone {
-            let mut state = self.state();
-            state.forget_connection(&id);
-            let bound = state.bound.entry(id).or_default();
-            bound.generation += 1;
-            bound.closed = true;
+        let mut first_gone = None;
+        loop {
+            let request = self.request(Empty {}, Some(&id))?;
+            let one = deadline.min(Instant::now() + limit);
+            let answer = self.attempt(request, one, &call).await;
+            let answer = answer.map_err(|failed| failed.into_error().at(&id));
+            let gone = matches!(&answer, Err(e) if e.code() == "TERMINAL_INSTANCE_NOT_FOUND");
+            if gone && first_gone.get_or_insert_with(Instant::now).elapsed() < settle {
+                tokio::time::sleep(SETTLE_PAUSE).await;
+                continue;
+            }
+            if answer.is_ok() || gone {
+                let mut state = self.state();
+                let connecting = state.connecting.contains(&id);
+                if !connecting {
+                    state.forget_connection(&id);
+                }
+                let bound = state.bound.entry(id).or_default();
+                bound.generation += 1;
+                bound.closed = true;
+                bound.used = false;
+                bound.unclear &= connecting;
+            }
+            return answer.map(|_| ());
         }
-        answer.map(|_| ())
+    }
+
+    /// Waits until no Connect of this id is running.
+    async fn connect_is_over(&self, id: &str) {
+        let mut ended = self.inner.connect_ended.subscribe();
+        let over = |_: &u64| !self.state().connecting.iter().any(|running| running == id);
+        let _ = ended.wait_for(over).await;
     }
 
     /// Closes every connection of [`connection_ids`](Self::connection_ids) and the one in use ([`id`](Self::id)), all at the same time,
-    /// and returns the ones that could not be closed.
+    /// and returns the ones that could not be closed. Like [`disconnect`](Self::disconnect) it waits for a connect that is still running.
     ///
     /// A connection that is already gone counts as closed. An empty list means that nothing this object used is billed any more.
     #[must_use = "a connection that could not be closed stays billed"]
     pub async fn disconnect_all(&self) -> Vec<FailedDisconnect> {
-        let all = self.to_close().into_iter().map(|connection_id| async move {
-            match self.disconnect_from(connection_id.as_str()).await {
-                Err(error) if error.code() != "TERMINAL_INSTANCE_NOT_FOUND" => {
-                    Some(FailedDisconnect {
-                        connection_id,
-                        error,
-                    })
+        let mut tried: Vec<String> = Vec::new();
+        let mut failed = Vec::new();
+        // Twice: a Connect that was running can have opened another id.
+        for _ in 0..2 {
+            let mut ids = self.to_close();
+            ids.retain(|id| !tried.contains(id));
+            tried.extend(ids.iter().cloned());
+            let all = ids.into_iter().map(|connection_id| async move {
+                match self.disconnect_from(connection_id.as_str()).await {
+                    Err(error) if error.code() != "TERMINAL_INSTANCE_NOT_FOUND" => {
+                        Some(FailedDisconnect {
+                            connection_id,
+                            error,
+                        })
+                    }
+                    _ => None,
                 }
-                _ => None,
-            }
-        });
-        let results = futures_util::future::join_all(all).await;
-        results.into_iter().flatten().collect()
+            });
+            let results = futures_util::future::join_all(all).await;
+            failed.extend(results.into_iter().flatten());
+        }
+        failed
     }
 
     /// Everything that can be open: also the connection in use, when this object has not opened it but used it.
     fn to_close(&self) -> Vec<String> {
         let state = self.state();
         let mut ids = state.connection_ids.clone();
-        let in_use = state.bound.get(&state.id).is_some_and(|b| !b.closed);
-        if in_use && !ids.contains(&state.id) {
-            ids.push(state.id.clone());
+        let given = self.inner.given_id.iter().chain([&state.id]);
+        let used = given.filter(|id| state.bound.get(*id).is_some_and(|b| b.used));
+        for id in state.connecting.iter().chain(used) {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
         }
         ids
     }
@@ -755,7 +882,8 @@ impl TradeLockerAccount {
     /// Closes every connection when it is dropped: also when your task is aborted, when it panics, or when its runtime shuts down.
     ///
     /// Call [`finish`](DisconnectGuard::finish) at the normal end. Only when that did not happen, dropping it disconnects, and that blocks
-    /// the thread for about 10 seconds at most, and prints a warning to stderr when something could not be closed. It cannot help when
+    /// the thread for about 10 seconds at most (longer after a connect that is still running or got no clear answer, see
+    /// [`disconnect`](Self::disconnect)), and prints a warning to stderr when something could not be closed. It cannot help when
     /// the process is killed, ends with `std::process::exit`, is built with `panic = "abort"`, or when the guard is in a `static`.
     pub fn disconnect_guard(&self) -> DisconnectGuard {
         DisconnectGuard {
@@ -1005,16 +1133,19 @@ impl TradeLockerAccount {
         (id, true)
     }
 
-    /// Marks an id that had another broker account. From now on nothing that was started before is sent on it.
-    fn start_reuse(&self, id: &str, account_id: &str) -> Reuse<'_> {
+    /// Marks an id as being connected. When it had another broker account, nothing that was started before is sent on it from now on:
+    /// the service changes the account of the id before its answer is here, and the answer can be lost.
+    fn start_connect(&self, id: &str, account_id: &str) -> Connecting {
         let mut state = self.state();
-        let reused = state.bound.get_mut(id).filter(|b| match &b.account_id {
+        state.connecting.push(id.to_string());
+        let bound = state.bound.entry(id.to_string()).or_default();
+        bound.became = None;
+        let is_reuse = match &bound.account_id {
             Some(known) => known != account_id,
             // Not known, but closed: this Connect opens something new.
-            None => b.closed,
-        });
-        let is_reuse = reused.is_some();
-        if let Some(bound) = reused {
+            None => bound.closed,
+        };
+        if is_reuse {
             bound.being_reused += 1;
             bound.generation += 1;
         }
@@ -1022,11 +1153,12 @@ impl TradeLockerAccount {
         if is_reuse {
             self.inner.reused.send_modify(|n| *n += 1);
         }
-        Reuse {
-            account: self,
+        Connecting {
+            account: self.clone(),
             id: id.to_string(),
             account_id: account_id.to_string(),
-            pending: is_reuse,
+            is_reuse,
+            is_clear: false,
         }
     }
 
@@ -1065,7 +1197,7 @@ impl TradeLockerAccount {
             let mut value: AsciiMetadataValue = id.parse().map_err(wrong)?;
             value.set_sensitive(true);
             metadata.insert("id", value);
-            self.state().bound.entry(id.to_string()).or_default(); // it is in use now
+            self.state().bound.entry(id.to_string()).or_default().used = true;
         }
         Ok(request)
     }
@@ -1073,7 +1205,7 @@ impl TradeLockerAccount {
     /// One attempt with a time limit.
     async fn attempt<T, R, F, Fut>(
         &self,
-        mut request: Request<T>,
+        request: Request<T>,
         deadline: Instant,
         send: &F,
     ) -> Result<R, Failed>
@@ -1082,6 +1214,24 @@ impl TradeLockerAccount {
         Fut: Future<Output = Result<Response<R>, Status>>,
     {
         let (channel, number) = self.channel().map_err(Failed::Here)?;
+        let answer = self.attempt_on(channel, request, deadline, send).await;
+        if matches!(&answer, Err(Failed::Call(s)) if s.code() == Code::DeadlineExceeded) {
+            self.leave_link(number);
+        }
+        answer
+    }
+
+    async fn attempt_on<T, R, F, Fut>(
+        &self,
+        channel: Checked,
+        mut request: Request<T>,
+        deadline: Instant,
+        send: &F,
+    ) -> Result<R, Failed>
+    where
+        F: Fn(Checked, Request<T>) -> Fut,
+        Fut: Future<Output = Result<Response<R>, Status>>,
+    {
         let too_long = || Status::deadline_exceeded("the call took too long");
         let limit = deadline.saturating_duration_since(Instant::now());
         request.set_timeout(limit);
@@ -1092,9 +1242,6 @@ impl TradeLockerAccount {
             Ok(Err(status)) => normalise(status),
             Err(_) => too_long(),
         };
-        if status.code() == Code::DeadlineExceeded {
-            self.leave_link(number);
-        }
         Err(Failed::Call(status))
     }
 
@@ -1314,18 +1461,33 @@ impl State {
     }
 }
 
-/// A Connect on an id that had another broker account. Until it has a clear answer, nobody knows which account is behind the id.
-struct Reuse<'a> {
-    account: &'a TradeLockerAccount,
+/// A Connect that is running. When its id had another broker account, nobody knows which account is behind the id until it has a clear
+/// answer.
+struct Connecting {
+    account: TradeLockerAccount,
     id: String,
     account_id: String,
-    pending: bool,
+    is_reuse: bool,
+    is_clear: bool,
 }
 
-impl Reuse<'_> {
+impl Connecting {
+    fn refused(&mut self) {
+        self.is_clear = true;
+        self.end_reuse(false);
+    }
+
+    fn opened(&mut self, id: &str) {
+        self.is_clear = true;
+        if let Some(bound) = self.account.state().bound.get_mut(&self.id) {
+            bound.unclear = false;
+        }
+        self.end_reuse(id == self.id);
+    }
+
     /// `changed` says whether the id has, or may have, the new account now.
-    fn end(&mut self, changed: bool) {
-        if !std::mem::take(&mut self.pending) {
+    fn end_reuse(&mut self, changed: bool) {
+        if !std::mem::take(&mut self.is_reuse) {
             return;
         }
         let mut state = self.account.state();
@@ -1335,7 +1497,7 @@ impl Reuse<'_> {
                 bound.owner += 1;
                 bound.generation += 1;
                 bound.closed = false;
-                bound.account_id = Some(std::mem::take(&mut self.account_id));
+                bound.account_id = Some(self.account_id.clone());
             }
         }
         drop(state);
@@ -1343,10 +1505,20 @@ impl Reuse<'_> {
     }
 }
 
-impl Drop for Reuse<'_> {
-    /// No clear answer: it was lost, or the future was dropped.
+impl Drop for Connecting {
     fn drop(&mut self) {
-        self.end(true);
+        self.end_reuse(true); // no clear answer, or nothing is left to end
+        let mut state = self.account.state();
+        if !self.is_clear {
+            // It may be open, or open later.
+            state.remember_connection(&self.id);
+            state.bound.entry(self.id.clone()).or_default().unclear = true;
+        }
+        if let Some(at) = state.connecting.iter().position(|id| *id == self.id) {
+            state.connecting.remove(at);
+        }
+        drop(state);
+        self.account.inner.connect_ended.send_modify(|n| *n += 1);
     }
 }
 
@@ -1579,9 +1751,9 @@ impl Drop for DisconnectGuard {
                 .enable_all()
                 .build();
             if let Ok(runtime) = runtime {
-                let limit = DISCONNECT_LIMIT + Duration::from_secs(1);
-                let all = async { tokio::time::timeout(limit, account.disconnect_all()).await };
-                let _ = runtime.block_on(all);
+                // Every step of it has its own time limit. What could not be closed is read below.
+                let _ = runtime.block_on(account.disconnect_all());
+                runtime.shutdown_background();
             }
             let left = account.to_close();
             if !left.is_empty() {
@@ -1605,6 +1777,26 @@ pub fn new_request_id() -> String {
     guid().replace('-', "")
 }
 
+/// The spelling of a connection id that the service uses: lower case, with dashes.
+pub(crate) fn canonical(id: &str) -> String {
+    if !is_guid(id) {
+        return id.to_string();
+    }
+    let hex = id.replace('-', "").to_ascii_lowercase();
+    dashed(&hex)
+}
+
+fn dashed(hex: &str) -> String {
+    let parts = [
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..],
+    ];
+    parts.join("-")
+}
+
 /// A random (version 4) GUID.
 fn guid() -> String {
     let mut bytes = [0; 16];
@@ -1620,15 +1812,7 @@ fn guid() -> String {
     let mut number = u128::from_be_bytes(bytes);
     number = number & !(0xf000 << 64) | 0x4000 << 64;
     number = number & !(0xc000 << 48) | 0x8000 << 48;
-    let hex = format!("{number:032x}");
-    let parts = [
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..],
-    ];
-    parts.join("-")
+    dashed(&format!("{number:032x}"))
 }
 
 fn invalid(text: &str) -> Error {

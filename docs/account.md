@@ -57,6 +57,13 @@ One account object can open several connections, one after another. Calls use th
   GUID, so you do not open a second connection.
 * Symbol ids belong to one connection. Another account can have other ids.
 * After a restart with a fixed GUID, `connect_by_token()` tells the SDK which account is behind it, and adds it to `connection_ids()`.
+  `disconnect_all()` closes it as soon as any call or stream was sent with it, also when that call failed.
+* Every spelling of a GUID (upper case, no dashes) means the same connection. The SDK uses lower case with dashes, as the service does.
+  Request ids are different: there `A` and `a` are two ids.
+* Printing an object of this SDK with `{:?}`, `{:#?}`, `dbg!` or the `?` of `tracing` hides the key, the password, the tokens and the grant, and
+  shortens the connection id. **Not hidden** are fields you print yourself: `account.id()`, `account.api_key()`, `data.id`, `sent.connection_id`,
+  `failed.connection_id`, `request.password`, and the protobuf bytes of a message. The messages have no `serde` support, so a JSON library
+  cannot print them by accident.
 * When a connect is refused, its id is forgotten only if this call made it. An error made up by the network is never a refusal. An id from a lost `connect` stays in `connection_ids()`.
   The error names the id it tried: `error.connection_id()`.
 * If you use your own GUID for one account, disconnect, and then use it for another account, everything from before ends with
