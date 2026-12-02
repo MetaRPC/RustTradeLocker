@@ -55,6 +55,12 @@ pub struct State {
     /// Quotes that follow the burst a little later.
     pub quote_rounds: Vec<(&'static str, &'static str)>,
     pub positions_delay: Duration,
+    /// Holds OpenedOrders, Symbols and GetCommand until it is notified.
+    pub hold_reads: HashMap<&'static str, Arc<Notify>>,
+    /// What the next trades do, one per trade. Without one a trade is not held.
+    pub hold_trades: VecDeque<Hold>,
+    /// States of the next trades, one per trade; then `trade_state`.
+    pub trade_states: VecDeque<CommandState>,
     pub no_connection: bool,
     /// The id a trial connection gets whatever was asked for.
     pub own_connection_id: Option<&'static str>,
@@ -92,6 +98,16 @@ pub struct State {
     pub gone: Vec<String>,
     accounts: HashMap<String, String>,
     trades: HashMap<String, String>,
+}
+
+/// Where a trade waits until it is notified.
+#[derive(Clone)]
+pub enum Hold {
+    Nowhere,
+    /// It has arrived, and nothing has happened.
+    AtTheServer(Arc<Notify>),
+    /// It is done, and the answer has not left.
+    AnswerOnItsWay(Arc<Notify>),
 }
 
 pub fn position(id: &str, symbol_id: &str, side: &str, quantity: &str) -> Position {
@@ -164,18 +180,47 @@ impl Fake {
         }
     }
 
+    async fn held(&self, method: &'static str) {
+        let hold = self.state().hold_reads.get(method).cloned();
+        if let Some(hold) = hold {
+            self.started.notify_one();
+            hold.notified().await;
+        }
+    }
+
     async fn trade<T: Any + Send>(
         &self,
         operation: &str,
         id: String,
         request: Request<T>,
     ) -> Reply<Command> {
+        let hold = self.state().hold_trades.pop_front();
+        let answer = self.execute(operation, id, request, &hold).await;
+        if let Some(Hold::AnswerOnItsWay(hold)) = hold {
+            self.started.notify_one();
+            hold.notified().await;
+        }
+        answer
+    }
+
+    async fn execute<T: Any + Send>(
+        &self,
+        operation: &str,
+        id: String,
+        request: Request<T>,
+        hold: &Option<Hold>,
+    ) -> Reply<Command> {
         let connection = connection(&request);
         let body: &dyn Any = request.get_ref();
         let closing = body.downcast_ref::<ClosePositionRequest>();
         let closing = closing.map(|r| r.position_id.clone());
         self.note(operation, request);
-        self.started.notify_one();
+        if !matches!(hold, Some(Hold::AnswerOnItsWay(_) | Hold::Nowhere)) {
+            self.started.notify_one();
+        }
+        if let Some(Hold::AtTheServer(hold)) = hold {
+            hold.notified().await;
+        }
         let delay = self.state().trade_delay;
         if operation == "PositionModify" {
             let mut s = self.state();
@@ -214,10 +259,11 @@ impl Fake {
                 }
             }
         }
+        let state = s.trade_states.pop_front().unwrap_or(s.trade_state);
         Ok(Response::new(Command {
             client_request_id: id,
             operation: operation.into(),
-            state: s.trade_state.into(),
+            state: state.into(),
             position_id: s.trade_position_id.into(),
             confirmed_position: s.confirmed_position.clone(),
             order_id: "o9".into(),
@@ -387,6 +433,7 @@ impl AccountHelper for Fake {
 
     async fn opened_orders(&self, r: Request<Empty>) -> Reply<Snapshot> {
         self.saw("OpenedOrders", r)?;
+        self.held("OpenedOrders").await;
         let delay = self.state().positions_delay;
         tokio::time::sleep(delay).await;
         Ok(Response::new(Snapshot {
@@ -424,6 +471,7 @@ impl MarketInfo for Fake {
     async fn symbols(&self, r: Request<Empty>) -> Reply<InstrumentsReply> {
         let id = connection(&r);
         self.saw("Symbols", r)?;
+        self.held("Symbols").await;
         let delay = self.state().symbols_delay;
         tokio::time::sleep(delay).await;
         let mut s = self.state();
@@ -504,6 +552,7 @@ impl TradingHelper for Fake {
     async fn get_command(&self, r: Request<GetCommandRequest>) -> Reply<Command> {
         let connection = connection(&r);
         let request = self.saw("GetCommand", r)?;
+        self.held("GetCommand").await;
         let mut s = self.state();
         if let Some((code, detail)) = s.command_failures.pop_front() {
             return Err(Status::new(code, detail));
@@ -718,6 +767,9 @@ pub fn start() -> (Fake, Server) {
             account_burst: 0,
             quote_rounds: Vec::new(),
             positions_delay: Duration::ZERO,
+            hold_reads: HashMap::new(),
+            hold_trades: VecDeque::new(),
+            trade_states: VecDeque::new(),
             no_connection: false,
             own_connection_id: None,
             trade_failure: None,

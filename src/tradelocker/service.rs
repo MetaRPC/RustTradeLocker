@@ -909,7 +909,7 @@ fn prepare(
     Ok(request)
 }
 
-fn is_final(command: &Command) -> bool {
+pub(crate) fn is_final(command: &Command) -> bool {
     matches!(
         command.state(),
         CommandState::Completed | CommandState::Rejected | CommandState::ExpiredBeforeDispatch

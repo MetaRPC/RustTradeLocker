@@ -6,8 +6,8 @@ use rust_decimal::Decimal;
 use tonic::Code;
 
 use super::account::{new_request_id, SentCommand, TradeLockerAccount};
-use super::service::{Fill, OrderOptions, OrderType, Side, TradeLockerService};
-use crate::helpers::error::{ApiException, Error, Result};
+use super::service::{is_final, Fill, OrderOptions, OrderType, Side, TradeLockerService};
+use crate::helpers::error::{ApiException, Error, Result, TradeOutcomeUnknown};
 use crate::helpers::values::dec;
 use crate::proto::protection_change::Change;
 use crate::proto::{
@@ -266,9 +266,9 @@ impl TradeLockerSugar {
     /// It stops after a close whose outcome is unknown, and reports the positions after it as not attempted. A refused close does not
     /// stop it. It returns an error only when the positions could not be read; then nothing was sent.
     ///
-    /// On a netting account it also closes units that were there before. When you drop the future, nothing more is sent; the closes that
-    /// were sent are in [`sent_trades`](TradeLockerAccount::sent_trades) with their answers, and the one on its way is in
-    /// [`take_dropped_trades`](TradeLockerAccount::take_dropped_trades).
+    /// On a netting account it also closes units that were there before. When you drop the future, nothing more is sent. The closes that
+    /// were sent are in [`sent_trades`](TradeLockerAccount::sent_trades) with their answers. The ones without a final answer (the one on its way,
+    /// and the ones answered with, for example, `SUBMITTED`) are in [`take_dropped_trades`](TradeLockerAccount::take_dropped_trades).
     pub fn close_all(
         &self,
         symbol: Option<&str>,
@@ -279,6 +279,10 @@ impl TradeLockerSugar {
         Box::pin(async move {
             let mut results = Vec::new();
             let mut stop = false;
+            let mut not_final = NotFinal {
+                account: here.account(),
+                trades: Vec::new(),
+            };
             for position in positions.await? {
                 let mut result = CloseResult {
                     position_id: position.id,
@@ -295,6 +299,7 @@ impl TradeLockerSugar {
                     result.outcome = match here.account().position_close(request).await {
                         Ok(command) => {
                             stop = command.state() == CommandState::ExecutionUnknown;
+                            not_final.add(&command);
                             CloseOutcome::Answered(Box::new(command))
                         }
                         Err(error) => {
@@ -309,6 +314,7 @@ impl TradeLockerSugar {
                 }
                 results.push(result);
             }
+            not_final.trades.clear(); // the caller gets them in the results
             Ok(results)
         })
     }
@@ -322,6 +328,31 @@ impl TradeLockerSugar {
         let options = OrderOptions::default();
         self.service
             .order(symbol, side, OrderType::Market, units, options)
+    }
+}
+
+/// The trades of one call that have an answer, but not a final one. Nobody may lose them when the future of the call is dropped.
+struct NotFinal<'a> {
+    account: &'a TradeLockerAccount,
+    trades: Vec<TradeOutcomeUnknown>,
+}
+
+impl NotFinal<'_> {
+    fn add(&mut self, command: &SentCommand) {
+        if !is_final(command) {
+            let (operation, id) = (&*command.operation, &*command.client_request_id);
+            let mut lost = TradeOutcomeUnknown::new(operation, id, &*command.connection_id);
+            lost.status_code = Code::Cancelled;
+            self.trades.push(lost);
+        }
+    }
+}
+
+impl Drop for NotFinal<'_> {
+    fn drop(&mut self) {
+        for lost in self.trades.drain(..) {
+            self.account.remember_dropped(lost);
+        }
     }
 }
 

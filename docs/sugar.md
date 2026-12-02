@@ -67,4 +67,4 @@ for result in sugar.close_all(None).await? {
 
 It stops after a close whose outcome is unknown. Every result has its request id, so nothing is lost. `Answered` is not always the end:
 wait with `wait_for_result(&**command)` while the state is `SUBMITTED`. If you drop it half way, nothing more is sent; the closes it sent
-are in `account.sent_trades()` with their answers.
+are in `account.sent_trades()` with their answers. The ones without a final answer are also in `account.take_dropped_trades()`.

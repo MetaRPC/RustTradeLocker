@@ -1164,6 +1164,330 @@ async fn dropping_buy_and_wait_after_the_order_was_sent_keeps_its_request_id() {
     assert_eq!(b.fake.state().count("OrderSend"), 1);
 }
 
+// -------------------------------------------------------------------- stopped after an unclear answer, without timers
+
+const NOT_FINAL: [CommandState; 4] = [
+    CommandState::Accepted,
+    CommandState::Dispatching,
+    CommandState::Submitted,
+    CommandState::ExecutionUnknown,
+];
+const FINAL: [CommandState; 3] = [
+    CommandState::Completed,
+    CommandState::Rejected,
+    CommandState::ExpiredBeforeDispatch,
+];
+
+fn hold() -> Arc<tokio::sync::Notify> {
+    Arc::new(tokio::sync::Notify::new())
+}
+
+/// The request ids of the trades that nobody waits for any more.
+fn unknown(b: &Bench) -> Vec<String> {
+    let dropped = b.account.take_dropped_trades();
+    let mut ids: Vec<String> = dropped.into_iter().map(|t| t.client_request_id).collect();
+    ids.sort();
+    ids
+}
+
+/// The request ids of the trades that were sent.
+fn sent(b: &Bench) -> Vec<String> {
+    let sent = b.account.sent_trades();
+    sent.into_iter().map(|t| t.client_request_id).collect()
+}
+
+fn sorted(mut ids: Vec<String>) -> Vec<String> {
+    ids.sort();
+    ids
+}
+
+/// Runs a call until the service has reached the place where the test holds it, and drops it there.
+async fn drop_when_held<T>(b: &Bench, call: impl std::future::Future<Output = T>) {
+    tokio::select! {
+        biased;
+        () = b.fake.started.notified() => {}
+        _ = call => panic!("it was not held"),
+    }
+}
+
+/// Runs a call until this many trades are sent, and drops it before the last one can have arrived.
+async fn drop_before_it_leaves<T>(
+    b: &Bench,
+    trades: usize,
+    call: impl std::future::Future<Output = T>,
+) {
+    let mut call = Box::pin(call);
+    while b.account.sent_trades().len() < trades {
+        assert!(futures_util::poll!(&mut call).is_pending());
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn close_all_that_is_stopped_before_the_first_close_is_no_unknown_trade() {
+    let b = bench();
+    drop(b.sugar.close_all(None)); // never started
+    assert!(b.fake.state().calls().is_empty());
+    b.fake.state().hold_reads.insert("OpenedOrders", hold());
+    drop_when_held(&b, b.sugar.close_all(None)).await;
+    assert!(unknown(&b).is_empty() && sent(&b).is_empty());
+    assert_eq!(b.fake.state().count("PositionClose"), 0);
+}
+
+#[tokio::test]
+async fn a_close_that_is_cut_is_unknown_wherever_it_was() {
+    // Before it leaves.
+    for first in [1, 2] {
+        let b = bench();
+        drop_before_it_leaves(&b, first, b.sugar.close_all(None)).await;
+        let all = sent(&b);
+        assert_eq!(all.len(), first);
+        assert!(unknown(&b).contains(&all[first - 1]));
+    }
+    // At the server, and with the answer on its way: the first, one between, the last.
+    for place in 0..3 {
+        for at_the_server in [true, false] {
+            let b = bench();
+            b.fake.state().trade_state = CommandState::Completed;
+            let here = match at_the_server {
+                true => fake::Hold::AtTheServer(hold()),
+                false => fake::Hold::AnswerOnItsWay(hold()),
+            };
+            let mut holds = std::collections::VecDeque::from(vec![fake::Hold::Nowhere; place]);
+            holds.push_back(here);
+            b.fake.state().hold_trades = holds;
+            drop_when_held(&b, b.sugar.close_all(None)).await;
+            let all = sent(&b);
+            assert_eq!(all.len(), place + 1);
+            assert_eq!(unknown(&b), all[place..], "{place} {at_the_server}"); // the others are final
+                                                                              // All results so far are there.
+            let answers = b
+                .account
+                .sent_trades()
+                .into_iter()
+                .map(|t| t.answer.is_some());
+            let answers: Vec<bool> = answers.collect();
+            assert_eq!(answers[..place], vec![true; place]);
+            assert!(!answers[place]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn close_all_that_is_stopped_after_an_answer_that_is_not_final_reports_it_as_unknown() {
+    for state in NOT_FINAL.into_iter().chain(FINAL) {
+        // Between the closes: the second one is at the server.
+        let b = bench();
+        b.fake.state().trade_states = [state].into();
+        b.fake.state().trade_state = CommandState::Completed;
+        b.fake.state().hold_trades = [fake::Hold::Nowhere, fake::Hold::AtTheServer(hold())].into();
+        if state == CommandState::ExecutionUnknown {
+            // It ends by itself, and says everything.
+            let results = b.sugar.close_all(None).await.unwrap();
+            let CloseOutcome::Answered(first) = &results[0].outcome else {
+                panic!("{:?}", results[0]);
+            };
+            assert_eq!(first.state(), state);
+            assert_eq!(first.client_request_id, results[0].client_request_id);
+            assert!(matches!(results[1].outcome, CloseOutcome::NotAttempted));
+            assert_eq!(b.fake.state().count("PositionClose"), 1);
+            assert!(unknown(&b).is_empty()); // the caller has it
+            continue;
+        }
+        drop_when_held(&b, b.sugar.close_all(None)).await;
+        let all = sent(&b);
+        assert_eq!(all.len(), 2);
+        let wanted = match NOT_FINAL.contains(&state) {
+            true => sorted(all.clone()),
+            false => all[1..].to_vec(),
+        };
+        let lost = b.account.take_dropped_trades();
+        for lost in &lost {
+            assert_eq!(lost.operation, "PositionClose");
+            assert_eq!(lost.connection_id, b.account.id());
+        }
+        let ids = lost.into_iter().map(|t| t.client_request_id).collect();
+        assert_eq!(sorted(ids), wanted, "{state:?}");
+        let answer = b.account.sent_trades().remove(0).answer.unwrap();
+        assert_eq!(answer.state(), state);
+        // The task that runs it is aborted: the same.
+        let b = bench();
+        b.fake.state().trade_states = [state].into();
+        b.fake.state().hold_trades = [fake::Hold::Nowhere, fake::Hold::AtTheServer(hold())].into();
+        let task = tokio::spawn(b.sugar.close_all(None));
+        b.fake.started.notified().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            unknown(&b).len(),
+            1 + usize::from(NOT_FINAL.contains(&state)),
+            "{state:?}"
+        );
+        // After the last: the caller has all results.
+        let b = bench();
+        b.fake.state().trade_state = state;
+        let results = b.sugar.close_all(None).await.unwrap();
+        let ids: Vec<String> = results.into_iter().map(|r| r.client_request_id).collect();
+        assert_eq!(ids, sent(&b));
+        assert!(unknown(&b).is_empty());
+    }
+    // The answer was lost: it ends by itself, and says everything.
+    let b = bench();
+    b.fake.state().trade_script = [Some((StatusCode::Unavailable, "lost"))].into();
+    let results = b.sugar.close_all(None).await.unwrap();
+    let CloseOutcome::Failed(Error::TradeOutcomeUnknown(e)) = &results[0].outcome else {
+        panic!("{:?}", results[0]);
+    };
+    assert_eq!(sent(&b), [e.client_request_id.as_str()]);
+}
+
+#[tokio::test]
+async fn close_all_of_a_closed_account_never_calls_a_sent_close_stopped() {
+    // Before anything: the plain error.
+    let b = bench();
+    b.account.close();
+    let e = b.sugar.close_all(None).await.unwrap_err();
+    assert!(matches!(e, Error::Closed), "{e:?}");
+    // While it reads the positions: still nothing was sent.
+    let b = bench();
+    let read = hold();
+    b.fake
+        .state()
+        .hold_reads
+        .insert("OpenedOrders", read.clone());
+    let task = tokio::spawn(b.sugar.close_all(None));
+    b.fake.started.notified().await;
+    b.account.close();
+    read.notify_one();
+    let results = task.await.unwrap().unwrap();
+    assert!(matches!(
+        &results[0].outcome,
+        CloseOutcome::Failed(Error::Closed)
+    ));
+    assert!(results.iter().all(|r| r.client_request_id.is_empty()));
+    assert!(sent(&b).is_empty() && unknown(&b).is_empty());
+    // During the first close: it finishes, and its answer is in the results with its request id.
+    for state in NOT_FINAL.into_iter().chain(FINAL) {
+        for lost in [false, true] {
+            let b = bench();
+            let close = hold();
+            b.fake.state().trade_state = state;
+            b.fake.state().hold_trades = [fake::Hold::AtTheServer(close.clone())].into();
+            if lost {
+                b.fake.state().trade_script = [Some((StatusCode::Unavailable, "lost"))].into();
+            }
+            let task = tokio::spawn(b.sugar.close_all(None));
+            b.fake.started.notified().await;
+            b.account.close();
+            close.notify_one();
+            let results = task.await.unwrap().unwrap();
+            assert_eq!(sent(&b), [results[0].client_request_id.as_str()]);
+            match &results[0].outcome {
+                CloseOutcome::Answered(command) if !lost => assert_eq!(command.state(), state),
+                CloseOutcome::Failed(Error::TradeOutcomeUnknown(e)) if lost => {
+                    assert_eq!(e.client_request_id, results[0].client_request_id);
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(results[1].client_request_id, "");
+            assert_eq!(b.fake.state().count("PositionClose"), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_market_order_that_is_stopped_after_an_unclear_answer_is_unknown() {
+    // Before it is sent: nothing.
+    for read in ["Symbols", "OpenedOrders"] {
+        let b = bench();
+        b.fake.state().hold_reads.insert(read, hold());
+        drop_when_held(&b, b.sugar.buy_market_and_wait("EURUSD", 1)).await;
+        if read == "Symbols" {
+            drop_when_held(&b, b.sugar.buy_market("EURUSD", 1)).await;
+        } else {
+            drop_when_held(&b, b.sugar.close("p1")).await;
+        }
+        assert!(sent(&b).is_empty() && unknown(&b).is_empty());
+    }
+    // During it.
+    for helper in 0..3 {
+        for place in 0..3 {
+            let b = bench();
+            let call: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> = match helper {
+                0 => Box::pin(futures_util::FutureExt::map(
+                    b.sugar.buy_market("EURUSD", 1),
+                    drop,
+                )),
+                1 => Box::pin(futures_util::FutureExt::map(
+                    b.sugar.buy_market_and_wait("EURUSD", 1),
+                    drop,
+                )),
+                _ => Box::pin(futures_util::FutureExt::map(b.sugar.close("p1"), drop)),
+            };
+            match place {
+                0 => drop_before_it_leaves(&b, 1, call).await,
+                1 => {
+                    b.fake.state().hold_trades = [fake::Hold::AtTheServer(hold())].into();
+                    drop_when_held(&b, call).await;
+                }
+                _ => {
+                    b.fake.state().hold_trades = [fake::Hold::AnswerOnItsWay(hold())].into();
+                    drop_when_held(&b, call).await;
+                }
+            }
+            assert_eq!(sent(&b).len(), 1);
+            assert_eq!(unknown(&b), sent(&b), "{helper} {place}");
+        }
+    }
+    // After an answer that is not final, while it asks for the result: dropped, or the account is closed.
+    for state in NOT_FINAL {
+        for closed in [false, true] {
+            let b = bench();
+            let question = hold();
+            b.fake.state().trade_state = state;
+            b.fake.state().command_state = state;
+            b.fake.state().hold_trades = [fake::Hold::Nowhere].into();
+            b.fake
+                .state()
+                .hold_reads
+                .insert("GetCommand", question.clone());
+            if !closed {
+                drop_when_held(&b, b.sugar.buy_market_and_wait("EURUSD", 1)).await;
+                assert_eq!(unknown(&b), sent(&b), "{state:?}");
+                continue;
+            }
+            let task = tokio::spawn(b.sugar.buy_market_and_wait("EURUSD", 1));
+            b.fake.started.notified().await;
+            b.account.close();
+            question.notify_one();
+            let e = task.await.unwrap().unwrap_err();
+            let Error::TradeOutcomeUnknown(e) = e else {
+                panic!("{e:?}");
+            };
+            assert_eq!([e.client_request_id], sent(&b)[..], "{state:?}");
+        }
+    }
+    // The account is closed before anything is sent: the plain error.
+    let b = bench();
+    let options = OrderOptions::default();
+    let order = b
+        .service
+        .prepare_order("EURUSD", Side::Buy, 1, options)
+        .await
+        .unwrap();
+    b.account.close();
+    let e = order.send_and_wait().await.unwrap_err();
+    assert!(matches!(e, Error::Closed), "{e:?}");
+    for e in [
+        b.sugar.buy_market("EURUSD", 1).await.unwrap_err(),
+        b.sugar.buy_market_and_wait("EURUSD", 1).await.unwrap_err(),
+        b.sugar.close_units("p1", 1).await.unwrap_err(),
+    ] {
+        assert!(matches!(e, Error::Closed), "{e:?}");
+    }
+    assert!(sent(&b).is_empty() && unknown(&b).is_empty());
+}
+
 // -------------------------------------------------------------------- netting
 
 #[tokio::test]
