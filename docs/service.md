@@ -34,4 +34,4 @@ service.order("EURUSD", Side::Buy, OrderType::Limit, 1000, options).await?;
 ## Symbol names
 
 The exact name comes first, then a name in any case, then the id. If several names fit in any case you get `SYMBOL_AMBIGUOUS` and nothing
-is sent. The list is kept for each connection. It is read once more when a symbol is not in it.
+is sent. The list is kept for one connection until the next connect or disconnect of it. It is read once more when a symbol is not in it.

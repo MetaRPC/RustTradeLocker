@@ -7,7 +7,7 @@ Rust SDK for the MetaRPC TradeLocker API. It reads accounts, streams prices and 
 
 !!! danger "An open connection costs money until you disconnect it"
     The first hour is the minimum. Ending your program, dropping the account object or calling `close()` does not stop it.
-    Always call `disconnect()`, also after an error. Open positions stay at the broker.
+    Always call `disconnect_all()`, also after an error and after Ctrl+C. Open positions stay at the broker.
 
 The endpoint is `tl.mrpc.pro:443` (gRPC over TLS).
 

@@ -7,8 +7,8 @@ Read accounts, stream prices and trade on TradeLocker from Rust. You talk to the
 > **Demo accounts only for now.** The production service currently accepts TradeLocker demo accounts, not live ones.
 
 > **An open connection costs money until you disconnect it.** The first hour is the minimum. Ending your program or calling `close()` does
-> not stop it. Always call `disconnect()`, also after an error. `account.connection_ids()` lists what is still open, and
-> `account.disconnect_all()` closes it. Open positions stay at the broker.
+> not stop it. `account.disconnect_all()` closes everything that is open and returns what it could not close. Open positions stay at the
+> broker.
 
 > **Without a key you get a trial.** It lasts about 15 minutes, with 3 connections per sign-in, and the service chooses the connection
 > ids. Never trade unattended with it.
@@ -37,8 +37,14 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 async fn main() -> Result<()> {
     // Get your API key at https://mrpc.pro/my
     let account = TradeLockerAccount::new("your_mrpc_api_key")?;
-    let result = read_account(&account).await;
-    account.disconnect_all().await?; // also after an error: an open connection costs money
+    let guard = account.disconnect_guard(); // disconnects also after a panic
+    let result = tokio::select! {
+        result = read_account(&account) => result,
+        _ = tokio::signal::ctrl_c() => Err("stopped".into()),
+    };
+    for failed in guard.finish().await {
+        eprintln!("still open and billed: {} {}", failed.connection_id, failed.error);
+    }
     result
 }
 
@@ -53,10 +59,8 @@ async fn read_account(account: &TradeLockerAccount) -> Result<()> {
         let kind = if a.live { "LIVE" } else { "demo" };
         println!("{} {} {} {kind}", a.account_number, a.name, a.currency);
     }
-    println!("Account number to use:");
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    let chosen = accounts.iter().find(|a| a.account_number == line.trim());
+    let wanted = std::env::var("ACCOUNT_NUMBER")?; // what the user chose
+    let chosen = accounts.iter().find(|a| a.account_number == wanted);
     let chosen = chosen.ok_or("that is not one of the accounts above")?;
     if chosen.live {
         return Err("demo accounts only".into());
@@ -86,8 +90,21 @@ cargo run --example quickstart
 | [low_level.rs](examples/low_level.rs) | raw requests and replies |
 | [trading.rs](examples/trading.rs) | opens, protects and closes a small position, demo accounts only |
 
-They ask which account to use, refuse live accounts, and always disconnect. They read `MRPC_API_KEY` and
+They ask which account to use and refuse live accounts. They disconnect after an error, a panic and Ctrl+C. They read `MRPC_API_KEY` and
 `TRADELOCKER_EMAIL`, `TRADELOCKER_PASSWORD`, `TRADELOCKER_SERVER`.
+
+## What happens on Ctrl+C
+
+Rust does **not** clean up by itself on Ctrl+C or SIGTERM. The process just ends, the connection stays open and billed, and positions stay
+open. Your program must catch the signal, as the quick start and the examples do (`tokio::signal`).
+
+| When | What the trading example does |
+| :-- | :-- |
+| before the buy | sends nothing, disconnects |
+| after the buy | tries once to close the position, then disconnects |
+| something goes wrong after the buy | prints `WARNING: position <id> may still be open` |
+
+`kill -9`, a power cut and `std::process::exit` cannot be caught.
 
 ## Three layers
 
@@ -106,6 +123,7 @@ They ask which account to use, refuse live accounts, and always disconnect. They
 - **A trade you drop is remembered.** A timeout or an aborted task drops the future, and then it cannot return an error. Ask `account.take_dropped_trades()`.
 - **The first answer is often `SUBMITTED`.** The result is not known yet. `wait_for_result` asks until there is one.
 - **`COMPLETED` means the processing finished, not that everything was filled.** `buy_market_and_wait` gives you the real position.
+- **A netting account adds an order to your older position.** `fill.existed_before` and `fill.filled` tell you. Close only the units you bought.
 - A command can also come back as `EXECUTION_UNKNOWN`. It is neither success nor failure.
 - A refused trade is not an error. It comes back as a command with the state `REJECTED` and an `error_code`.
 - **Every call stays on the connection that was in use when you made it.** Connecting another account never moves an order or a stream.

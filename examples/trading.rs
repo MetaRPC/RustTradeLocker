@@ -1,78 +1,160 @@
 //! Buys the smallest EURUSD position on a DEMO account, protects it and closes it. Run: cargo run --example trading
+//!
+//! It needs an account without a position in EURUSD. Ctrl+C before the buy stops it. After the buy it closes the position first.
 
-mod common;
+pub mod common;
 
-use metarpc_tradelocker::proto::{Command, CommandState, Position};
+use std::time::Duration;
+
+use common::Stop;
+use metarpc_tradelocker::proto::{CommandState, Position};
 use metarpc_tradelocker::{
-    to_decimal, Decimal, Error, Result, TradeLockerAccount, TradeLockerService, TradeLockerSugar,
+    to_decimal, Decimal, Error, Fill, Result, SentCommand, TradeLockerAccount, TradeLockerService,
+    TradeLockerSugar,
 };
 
-const CHECK: &str = "Check your open positions: one may be open.";
+const SYMBOL: &str = "EURUSD";
 
-/// Waits for the result of a command and says it.
-async fn settle(sugar: &TradeLockerSugar, what: &str, command: Command) -> Result<CommandState> {
-    let last = sugar.service().wait_for_result(&command).await?;
-    println!("{what}: {} {}", last.state().as_str_name(), last.error_code);
-    Ok(last.state())
+/// Says that a position may be open, on EVERY way out of this example, until it is confirmed closed.
+struct MayBeOpen<'a> {
+    say: &'a dyn Fn(String),
+    position: Option<String>,
+    closed: bool,
 }
 
-async fn buy(sugar: &TradeLockerSugar) -> Result<Option<Position>> {
-    let symbol = sugar.service().symbol("EURUSD").await?;
+impl Drop for MayBeOpen<'_> {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        let which = match &self.position {
+            Some(id) => format!("position {id} may still be open"),
+            None => "a position may be open".to_string(),
+        };
+        (self.say)(format!("WARNING: {which}. Check your account."));
+    }
+}
+
+/// Waits for the result of a command, and not for long.
+async fn settle(sugar: &TradeLockerSugar, sent: SentCommand) -> Result<SentCommand> {
+    let limit = Duration::from_secs(15);
+    sugar.service().wait_for_result_with(&sent, limit).await
+}
+
+async fn protect(sugar: &TradeLockerSugar, position: &Position) -> Result<CommandState> {
+    let Some(price) = to_decimal(&position.price)? else {
+        return Ok(CommandState::Unspecified);
+    };
+    let stop_loss = (price * Decimal::new(98, 2)).round_dp(4);
+    let sent = sugar.protect(&position.id, Some(stop_loss), None).await?;
+    Ok(settle(sugar, sent).await?.state())
+}
+
+/// Closes the units this order bought, once, and looks whether they are gone.
+async fn close(sugar: &TradeLockerSugar, position: &Position, units: Decimal) -> Result<bool> {
+    match sugar.close(&position.id, Some(units)).await {
+        Ok(sent) => {
+            settle(sugar, sent).await?;
+        }
+        // Nobody knows whether it was closed. It is never sent again; the list of positions shows what happened.
+        Err(Error::TradeOutcomeUnknown(_)) => {}
+        Err(error) => return Err(error),
+    }
+    for _ in 0..10 {
+        let positions = sugar.service().positions(None).await?;
+        if !positions.iter().any(|p| p.id == position.id) {
+            return Ok(true);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Ok(false)
+}
+
+async fn buy(sugar: &TradeLockerSugar) -> Result<Fill> {
+    let symbol = sugar.service().symbol(SYMBOL).await?;
     let units = to_decimal(&symbol.min_quantity)?.unwrap_or(Decimal::from(1000));
-    let fill = sugar.buy_market_and_wait("EURUSD", units).await?;
-    let state = fill.command.state();
-    println!("buy: {} {}", state.as_str_name(), fill.command.error_code);
-    if fill.position.is_none() && state != CommandState::Rejected {
-        println!("No position was found. {CHECK}");
-    }
-    Ok(fill.position)
+    sugar.buy_market_and_wait(SYMBOL, units).await
 }
 
-async fn protect_and_close(sugar: &TradeLockerSugar, position: &Position) -> Result<()> {
-    if let Some(price) = to_decimal(&position.price)? {
-        let stop = (price * Decimal::new(98, 2)).round_dp(4);
-        let command = sugar.protect(&position.id, Some(stop), None).await?;
-        settle(sugar, "stop loss", command).await?;
+async fn trade(sugar: &TradeLockerSugar, stop: &Stop, say: &dyn Fn(String)) -> common::Result<()> {
+    // A netting account would add the order to your own position.
+    if !sugar.service().positions(Some(SYMBOL)).await?.is_empty() {
+        return Err("This example needs an account without a position in EURUSD.".into());
     }
-    let command = sugar.close(&position.id, None).await?;
-    settle(sugar, "close", command).await?;
-    let left = sugar.service().positions(None).await?;
-    if left.iter().any(|p| p.id == position.id) {
-        println!("The position is still open. {CHECK}");
+    if stop.is_set() {
+        return Err("Stopped before the buy.".into());
     }
+
+    let mut open = MayBeOpen {
+        say,
+        position: None,
+        closed: false,
+    };
+    // The buy is never broken off: its answer names the position.
+    let fill = match buy(sugar).await {
+        Ok(fill) => fill,
+        Err(Error::TradeOutcomeUnknown(lost)) => {
+            // The answer was lost. Ask what happened. Never send the order again blindly.
+            let found = sugar.service().resolve_outcome(&lost).await?;
+            let state = found.map_or("no record", |c| c.state().as_str_name());
+            say(format!("outcome of {}: {state}", lost.operation));
+            return Err(lost.into());
+        }
+        Err(error) => {
+            open.closed = true; // refused, or not even sent
+            return Err(error.into());
+        }
+    };
+    let state = fill.command.state();
+    say(format!(
+        "buy: {} {}",
+        state.as_str_name(),
+        fill.command.error_code
+    ));
+    if matches!(
+        state,
+        CommandState::Rejected | CommandState::ExpiredBeforeDispatch
+    ) {
+        open.closed = true;
+        return Ok(());
+    }
+    let Some(position) = &fill.position else {
+        return Err("No position was found.".into());
+    };
+    open.position = Some(position.id.clone());
+    let Some(units) = fill.filled.filter(|_| !fill.existed_before) else {
+        return Err("The order changed an older position. It is not touched.".into());
+    };
+    say(format!("position {} with {units} units", position.id));
+
+    // When the stop loss fails, or you stop it, the position is closed all the same.
+    match stop.or(protect(sugar, position)).await {
+        Some(Ok(state)) => say(format!("stop loss: {}", state.as_str_name())),
+        Some(Err(error)) => say(format!("stop loss failed: {error}")),
+        None => say("Stopped. Closing the position first.".to_string()),
+    }
+
+    open.closed = close(sugar, position, units).await?;
+    if !open.closed {
+        return Err("The position was not confirmed closed.".into());
+    }
+    say("closed".to_string());
     Ok(())
 }
 
-async fn trade(sugar: &TradeLockerSugar) -> Result<()> {
-    match buy(sugar).await? {
-        Some(position) => protect_and_close(sugar, &position).await,
-        None => Ok(()),
-    }
-}
-
-pub async fn run(account: &TradeLockerAccount) -> common::Result<()> {
+pub async fn run(
+    account: &TradeLockerAccount,
+    stop: &Stop,
+    say: &dyn Fn(String),
+) -> common::Result<()> {
     if account.is_trial() {
-        println!("Trial: the connection closes by itself after about 15 minutes. Do not trade unattended.");
+        say("Trial: the connection closes by itself after about 15 minutes.".to_string());
     }
-    let service = TradeLockerService::new(account.clone());
-    let sugar = TradeLockerSugar::new(service.clone());
-    match trade(&sugar).await {
-        Err(Error::TradeOutcomeUnknown(lost)) => {
-            // The answer was lost. Ask what happened. Never send the order again blindly.
-            let found = service.resolve_outcome(&lost).await?;
-            let state = found.map_or("no record", |c| c.state().as_str_name());
-            println!("outcome of {}: {state}. {CHECK}", lost.operation);
-            Ok(())
-        }
-        Err(error) => {
-            println!("{CHECK}");
-            Err(error.into())
-        }
-        Ok(()) => Ok(()),
-    }
+    let sugar = TradeLockerSugar::new(TradeLockerService::new(account.clone()));
+    trade(&sugar, stop, say).await
 }
 
 #[tokio::main]
-async fn main() -> std::process::ExitCode {
-    common::start(run).await
+async fn main() {
+    common::start(async |account, stop| run(account, stop, &|line| println!("{line}")).await).await;
 }

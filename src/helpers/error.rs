@@ -21,17 +21,20 @@ pub enum Error {
     InvalidArgument(String),
     /// The account object was closed. Nothing was sent.
     Closed,
+    /// The call was made outside a tokio runtime. Nothing was sent.
+    NoRuntime,
 }
 
 impl Error {
     /// A stable code: the reason of the service such as `TERMINAL_INSTANCE_NOT_FOUND`, or the name of the gRPC status when there is
-    /// no reason, or `TRADE_OUTCOME_UNKNOWN`, `INVALID_ARGUMENT`, `CLOSED`.
+    /// no reason, or `TRADE_OUTCOME_UNKNOWN`, `INVALID_ARGUMENT`, `CLOSED`, `NO_RUNTIME`.
     pub fn code(&self) -> &str {
         match self {
             Error::Api(e) => &e.code,
             Error::TradeOutcomeUnknown(_) => TradeOutcomeUnknown::CODE,
             Error::InvalidArgument(_) => "INVALID_ARGUMENT",
             Error::Closed => "CLOSED",
+            Error::NoRuntime => "NO_RUNTIME",
         }
     }
 
@@ -51,6 +54,23 @@ impl Error {
             Error::TradeOutcomeUnknown(e) => Some(&e.client_request_id),
             _ => None,
         }
+    }
+
+    /// The connection this error is about: the one a trade was sent on, or the id a Connect tried.
+    pub fn connection_id(&self) -> Option<&str> {
+        match self {
+            Error::Api(e) => e.connection_id.as_deref(),
+            Error::TradeOutcomeUnknown(e) => Some(&e.connection_id),
+            _ => None,
+        }
+    }
+
+    /// Names the connection an error belongs to.
+    pub(crate) fn at(mut self, connection_id: &str) -> Self {
+        if let Error::Api(e) = &mut self {
+            e.connection_id = Some(connection_id.to_string());
+        }
+        self
     }
 
     /// Names the trade an error belongs to.
@@ -77,6 +97,7 @@ impl fmt::Display for Error {
             Error::TradeOutcomeUnknown(e) => e.fmt(f),
             Error::InvalidArgument(text) => f.write_str(text),
             Error::Closed => f.write_str("this account object is closed"),
+            Error::NoRuntime => f.write_str("call this inside a tokio runtime"),
         }
     }
 }
@@ -103,7 +124,7 @@ impl From<TradeOutcomeUnknown> for Error {
 }
 
 /// The service refused the call, or it could not be reached.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct ApiException {
     /// A stable reason such as `TERMINAL_INSTANCE_NOT_FOUND`, or the name of the gRPC status when there is no reason.
@@ -114,6 +135,20 @@ pub struct ApiException {
     pub message: String,
     /// The request id, when a trading call failed.
     pub client_request_id: Option<String>,
+    /// The connection id a failed Connect tried, or the one a failed trading call was for. Keep it private.
+    pub connection_id: Option<String>,
+}
+
+impl fmt::Debug for ApiException {
+    /// Without the connection id.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiException")
+            .field("code", &self.code)
+            .field("status_code", &self.status_code)
+            .field("message", &self.message)
+            .field("client_request_id", &self.client_request_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ApiException {
@@ -127,6 +162,7 @@ impl ApiException {
             message: message.into(),
             status_code,
             client_request_id: None,
+            connection_id: None,
         }
     }
 
@@ -151,7 +187,7 @@ impl StdError for ApiException {}
 /// A trading call lost its answer. The trade may or may not have happened. It was NOT sent again.
 ///
 /// Ask [`TradeLockerService::resolve_outcome`](crate::TradeLockerService::resolve_outcome) and check the open positions before doing anything else.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct TradeOutcomeUnknown {
     /// The trading call, for example `OrderSend`.
@@ -164,6 +200,29 @@ pub struct TradeOutcomeUnknown {
     pub status_code: Code,
     /// What went wrong, when there is more to say.
     pub cause: Option<Arc<dyn StdError + Send + Sync>>,
+}
+
+impl fmt::Debug for TradeOutcomeUnknown {
+    /// The connection id is shortened.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TradeOutcomeUnknown")
+            .field("operation", &self.operation)
+            .field("client_request_id", &self.client_request_id)
+            .field("connection_id", &masked(&self.connection_id))
+            .field("status_code", &self.status_code)
+            .field("cause", &self.cause)
+            .finish()
+    }
+}
+
+/// The start of a secret, enough to tell two of them apart.
+pub(crate) fn masked(secret: &str) -> String {
+    let start: String = secret.chars().take(4).collect();
+    match secret.chars().count() {
+        0 => String::new(),
+        n if n < 12 => "...".to_string(),
+        _ => format!("{start}..."),
+    }
 }
 
 impl TradeOutcomeUnknown {

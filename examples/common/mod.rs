@@ -1,6 +1,6 @@
 //! Shared by the examples: signs in, lets you choose a DEMO account, connects it, runs one example, disconnects.
 //!
-//! An open connection is billed until it is disconnected, so this disconnects also after an error.
+//! An open connection is billed until it is disconnected. So this disconnects after an error and after Ctrl+C (or SIGTERM) too.
 //!
 //! Settings come from environment variables:
 //!   MRPC_API_KEY              your key from https://mrpc.pro/my (without it the trial key TRIAL is used)
@@ -10,12 +10,85 @@
 //!   TRADELOCKER_ACCOUNT_NUMBER    the demo account to use; without it you are asked
 
 use std::error::Error;
-use std::process::ExitCode;
+use std::future::Future;
+use std::sync::Arc;
 
 use metarpc_tradelocker::proto::ProviderAccount;
 use metarpc_tradelocker::TradeLockerAccount;
+use tokio::sync::watch;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// Tells an example to stop. Cloning it is cheap.
+#[derive(Clone)]
+pub struct Stop(Arc<watch::Sender<bool>>);
+
+impl Stop {
+    /// Nothing sets this one but [`Stop::now`].
+    pub fn by_hand() -> Self {
+        Stop(Arc::new(watch::Sender::new(false)))
+    }
+
+    /// Set by Ctrl+C, by SIGTERM (Unix), by Ctrl+Break and by closing the window (Windows). It listens until the program ends, so a second Ctrl+C does not kill the clean-up.
+    pub fn on_signals() -> Self {
+        let stop = Stop::by_hand();
+        let on_signal = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                if signal().await.is_err() {
+                    return;
+                }
+                eprintln!("Stopping. Please wait for the clean-up.");
+                on_signal.now();
+            }
+        });
+        stop
+    }
+
+    /// Stops.
+    pub fn now(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_set(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Waits until it is set.
+    pub async fn wait(&self) {
+        let _ = self.0.subscribe().wait_for(|set| *set).await;
+    }
+
+    /// Does the work unless it is told to stop first. The work is dropped then.
+    pub async fn or<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.wait() => None,
+            result = work => Some(result),
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn signal() -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
+#[cfg(windows)]
+async fn signal() -> std::io::Result<()> {
+    use tokio::signal::windows::{ctrl_break, ctrl_close};
+    let (mut brk, mut close) = (ctrl_break()?, ctrl_close()?);
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = brk.recv() => Ok(()),
+        _ = close.recv() => Ok(()),
+    }
+}
 
 async fn sign_in(account: &TradeLockerAccount) -> Result<()> {
     let wanted = |name: &str| setting(name).ok_or(format!("Set the environment variable {name}."));
@@ -39,7 +112,7 @@ fn show(account: &ProviderAccount) -> String {
 }
 
 /// Shows the accounts and returns the demo account you choose.
-pub fn choose(accounts: Vec<ProviderAccount>) -> Result<ProviderAccount> {
+async fn choose(accounts: Vec<ProviderAccount>) -> Result<ProviderAccount> {
     if accounts.is_empty() {
         return Err("This sign-in has no accounts.".into());
     }
@@ -50,9 +123,12 @@ pub fn choose(accounts: Vec<ProviderAccount>) -> Result<ProviderAccount> {
         Some(number) => number,
         None => {
             println!("Account number to use:");
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line)?;
-            line.trim().to_string()
+            let read = || -> std::io::Result<String> {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                Ok(line.trim().to_string())
+            };
+            tokio::task::spawn_blocking(read).await??
         }
     };
     let found = accounts.into_iter().find(|a| a.account_number == wanted);
@@ -63,35 +139,54 @@ pub fn choose(accounts: Vec<ProviderAccount>) -> Result<ProviderAccount> {
     }
 }
 
+async fn sign_in_and_choose(account: &TradeLockerAccount) -> Result<ProviderAccount> {
+    sign_in(account).await?;
+    choose(account.accounts()).await
+}
+
 /// Connects the account you choose, runs one example and disconnects, whatever happens.
 pub async fn connected(
     account: &TradeLockerAccount,
-    run: impl AsyncFnOnce(&TradeLockerAccount) -> Result<()>,
+    stop: &Stop,
+    run: impl AsyncFnOnce(&TradeLockerAccount, &Stop) -> Result<()>,
 ) -> Result<()> {
-    sign_in(account).await?;
-    let chosen = choose(account.accounts())?;
-    let result = match account.connect(chosen.account_id).await {
-        Ok(_) => run(account).await,
-        Err(error) => Err(error.into()),
+    // Disconnects also when this task panics or is aborted.
+    let guard = account.disconnect_guard();
+    let result = match stop.or(sign_in_and_choose(account)).await {
+        None => Err("Stopped before anything was connected.".into()),
+        Some(Err(error)) => Err(error),
+        // A connect is never broken off: its answer names the connection to close.
+        Some(Ok(chosen)) => match account.connect(chosen.account_id).await {
+            Err(error) => Err(error.into()),
+            Ok(_) if stop.is_set() => Err("Stopped.".into()),
+            Ok(_) => run(account, stop).await,
+        },
     };
     // Also when the answer of connect was lost: that connection may be open and billed.
-    if let Err(error) = account.disconnect_all().await {
-        eprintln!("Not disconnected, so still billed: {error}");
+    for failed in guard.finish().await {
+        let id = &failed.connection_id;
+        eprintln!(
+            "WARNING: connection {id} may still be open and billed: {}",
+            failed.error
+        );
     }
     result
 }
 
 /// What every example's `main` does.
-pub async fn start(run: impl AsyncFnOnce(&TradeLockerAccount) -> Result<()>) -> ExitCode {
+pub async fn start(run: impl AsyncFnOnce(&TradeLockerAccount, &Stop) -> Result<()>) {
+    let stop = Stop::on_signals();
     let result = match TradeLockerAccount::from_env() {
-        Ok(account) => connected(&account, run).await,
+        Ok(account) => connected(&account, &stop, run).await,
         Err(error) => Err(error.into()),
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
+    let code = match result {
+        Ok(()) => 0,
         Err(error) => {
             eprintln!("{error}");
-            ExitCode::FAILURE
+            1
         }
-    }
+    };
+    // Everything is disconnected. A question that still waits for your keyboard must not hold the program.
+    std::process::exit(code);
 }

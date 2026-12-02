@@ -6,7 +6,7 @@ The top layer: one line per trade. Quantities are units, not lots.
 let sugar = TradeLockerSugar::from(account.clone());
 let fill = sugar.buy_market_and_wait("EURUSD", 1000).await?;
 match &fill.position {
-    Some(position) => println!("{} units are really there", fill.quantity()?.unwrap_or_default()),
+    Some(position) => println!("{} has {:?} units, {:?} of them new", position.id, fill.quantity()?, fill.filled),
     None => println!("no position was found: check your open positions"),
 }
 ```
@@ -23,9 +23,22 @@ match &fill.position {
 
 A refused trade is not an error. It comes back as a command with the state `REJECTED` and an `error_code`.
 
-The position of `buy_market_and_wait` is found by its id, or else by comparing the positions before and after. If the position existed
-before (netting account), its size is the sum. If several new positions appear at once, it says `None`, because nobody can tell which one
-is yours.
+The position of `buy_market_and_wait` is found by its id, or else as the only position of this symbol that is new or has changed. If
+several changed at once, it says `None`, because nobody can tell which one is yours.
+
+## Netting accounts
+
+A netting account keeps one position per symbol, so an order changes the one you already have.
+
+| Field | Meaning |
+| :-- | :-- |
+| `fill.position` | the position as it is now |
+| `fill.existed_before` | it was there before this order. Do not change its stop loss |
+| `fill.filled` | the units this order added. `None`: nobody can tell, for example when the order went against the position |
+| `fill.quantity()` | the whole size, with the older units |
+
+Close only what you bought: `sugar.close(&position.id, fill.filled)`. `close(id, None)` and `close_all` close everything, also older units.
+After an error in the helper you get `TradeOutcomeUnknown` with the request id. If you drop it, the trade is in `take_dropped_trades()`.
 
 ## close_all
 
@@ -40,4 +53,5 @@ for result in sugar.close_all(None).await? {
 ```
 
 It stops after a close whose outcome is unknown. Every result has its request id, so nothing is lost. `Answered` is not always the end:
-wait with `wait_for_result` while the state is `SUBMITTED`.
+wait with `wait_for_result(&**command)` while the state is `SUBMITTED`. If you drop it half way, nothing more is sent; the closes it sent
+are in `account.sent_trades()` with their answers.

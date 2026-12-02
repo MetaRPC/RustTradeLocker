@@ -39,7 +39,7 @@ jobs:
         python-version: '3.12'
 
     - name: Install MkDocs
-      run: pip install mkdocs==1.6.1 mkdocs-material==9.7.7 pymdown-extensions==10.21.3
+      run: pip install mkdocs==1.6.1 mkdocs-material==9.7.7 pymdown-extensions==13.1.2
 
     - name: Validate Docs Build
       run: mkdocs build --strict

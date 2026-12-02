@@ -11,7 +11,9 @@ The low layer. One method per API call. Messages are in `metarpc_tradelocker::pr
 | `connect_by_token()` | checks the connection |
 | `reconnect(force)` | repairs the broker link |
 | `disconnect()` | closes the connection in use |
-| `disconnect_from(connection_id)`, `disconnect_all()` | closes one, or everything this object opened |
+| `disconnect_from(connection_id)` | closes one connection |
+| `disconnect_all()` | closes everything this object opened, and returns what it could not close |
+| `disconnect_guard()` | disconnects when it is dropped, see [Always disconnect](getting_started.md#always-disconnect) |
 | `connection_ids()` | what this object opened and did not close |
 | `at_connection(connection_id)` | a copy that always uses one connection |
 | `close()` | closes the network channel and ends the streams; does **not** disconnect |
@@ -40,7 +42,9 @@ The low layer. One method per API call. Messages are in `metarpc_tradelocker::pr
 Reads are tried up to three times when the service is briefly unavailable (status `UNAVAILABLE`), within the call timeout.
 Nothing else is repeated. Redirects are never followed.
 
-An account is cheap to clone; the clones share one state. Use it inside one tokio runtime.
+An account is cheap to clone; the clones share one state.
+
+Printing any object with `{:?}` never shows the API key, tokens, the grant or a whole connection id.
 
 ## Connections
 
@@ -52,6 +56,10 @@ One account object can open several connections, one after another. Calls use th
 * Each `connect` gets a new GUID from the SDK. When the answer of `connect` is lost, calling it again for the same account uses the same
   GUID, so you do not open a second connection.
 * Symbol ids belong to one connection. Another account can have other ids.
+* When a connect is refused, its id is forgotten only if this call made it. An id from a lost `connect` stays in `connection_ids()`.
+  The error names the id it tried: `error.connection_id()`.
+* If you use your own GUID for one account, disconnect, and then use it for another account, everything from before ends with
+  `CONNECTION_REUSED`. Nothing is sent to the wrong account. The SDK can see this only inside one account object and its clones.
 
 ```rust
 account.connect("1").await?;

@@ -5,14 +5,13 @@ use std::future::Future;
 use rust_decimal::Decimal;
 use tonic::Code;
 
-use super::account::{new_request_id, TradeLockerAccount};
+use super::account::{new_request_id, SentCommand, TradeLockerAccount};
 use super::service::{Fill, OrderOptions, OrderType, Side, TradeLockerService};
 use crate::helpers::error::{ApiException, Error, Result};
 use crate::helpers::values::dec;
 use crate::proto::protection_change::Change;
 use crate::proto::{
-    ClosePositionRequest, Command, CommandState, DecimalValue, ModifyPositionRequest,
-    ProtectionChange,
+    ClosePositionRequest, CommandState, DecimalValue, ModifyPositionRequest, ProtectionChange,
 };
 
 /// Top layer: one line per trade. Quantities are UNITS, not lots. Every trading call is sent exactly once, on the connection that is in
@@ -41,10 +40,10 @@ pub struct CloseResult {
 #[derive(Debug, Clone)]
 pub enum CloseOutcome {
     /// The service answered. Look at the state: the close can be rejected, or only submitted so far.
-    Answered(Box<Command>),
+    Answered(Box<SentCommand>),
     /// The close failed. With [`Error::TradeOutcomeUnknown`] nobody knows whether it was executed.
     Failed(Error),
-    /// Not sent, because the outcome of a close before it is unknown.
+    /// Not sent, because the outcome of a close before it is unknown, or because the account was closed.
     NotAttempted,
 }
 
@@ -77,7 +76,7 @@ impl TradeLockerSugar {
         &self,
         symbol: &str,
         units: impl Into<Decimal>,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         self.market(symbol, Side::Buy, units.into())
     }
 
@@ -86,7 +85,7 @@ impl TradeLockerSugar {
         &self,
         symbol: &str,
         units: impl Into<Decimal>,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         self.market(symbol, Side::Sell, units.into())
     }
 
@@ -120,7 +119,7 @@ impl TradeLockerSugar {
         price: Decimal,
         stop_loss: Option<Decimal>,
         take_profit: Option<Decimal>,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let options = at(price, stop_loss, take_profit);
         self.service
             .order(symbol, Side::Buy, OrderType::Limit, units, options)
@@ -134,7 +133,7 @@ impl TradeLockerSugar {
         price: Decimal,
         stop_loss: Option<Decimal>,
         take_profit: Option<Decimal>,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let options = at(price, stop_loss, take_profit);
         self.service
             .order(symbol, Side::Sell, OrderType::Limit, units, options)
@@ -148,7 +147,7 @@ impl TradeLockerSugar {
         price: Decimal,
         stop_loss: Option<Decimal>,
         take_profit: Option<Decimal>,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let options = at(price, stop_loss, take_profit);
         self.service
             .order(symbol, Side::Buy, OrderType::Stop, units, options)
@@ -162,7 +161,7 @@ impl TradeLockerSugar {
         price: Decimal,
         stop_loss: Option<Decimal>,
         take_profit: Option<Decimal>,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let options = at(price, stop_loss, take_profit);
         self.service
             .order(symbol, Side::Sell, OrderType::Stop, units, options)
@@ -174,7 +173,7 @@ impl TradeLockerSugar {
         position_id: &str,
         stop_loss: Option<Decimal>,
         take_profit: Option<Decimal>,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let change = |price: Decimal| ProtectionChange {
             change: Some(Change::Value(dec(price))),
         };
@@ -189,7 +188,7 @@ impl TradeLockerSugar {
         position_id: &str,
         stop_loss: bool,
         take_profit: bool,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let clear = ProtectionChange {
             change: Some(Change::Clear(true)),
         };
@@ -207,7 +206,7 @@ impl TradeLockerSugar {
         nothing: bool,
         stop_loss: Option<ProtectionChange>,
         take_profit: Option<ProtectionChange>,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let answer = self
             .service
             .account()
@@ -233,7 +232,7 @@ impl TradeLockerSugar {
         &self,
         position_id: &str,
         units: Option<Decimal>,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let here = self.service.here();
         let request = ClosePositionRequest {
             position_id: position_id.into(),
@@ -250,22 +249,27 @@ impl TradeLockerSugar {
     ///
     /// It stops after a close whose outcome is unknown, and reports the positions after it as not attempted. A refused close does not
     /// stop it. It returns an error only when the positions could not be read; then nothing was sent.
+    ///
+    /// On a netting account it also closes units that were there before. When you drop the future, nothing more is sent; the closes that
+    /// were sent are in [`sent_trades`](TradeLockerAccount::sent_trades) with their answers, and the one on its way is in
+    /// [`take_dropped_trades`](TradeLockerAccount::take_dropped_trades).
     pub fn close_all(
         &self,
         symbol: Option<&str>,
     ) -> impl Future<Output = Result<Vec<CloseResult>>> + Send + 'static {
         let here = self.service.here();
         let positions = here.positions(symbol);
-        async move {
+        // On the heap, so that the future of the caller stays small.
+        Box::pin(async move {
             let mut results = Vec::new();
-            let mut unknown = false;
+            let mut stop = false;
             for position in positions.await? {
                 let mut result = CloseResult {
                     position_id: position.id,
                     client_request_id: String::new(),
                     outcome: CloseOutcome::NotAttempted,
                 };
-                if !unknown {
+                if !stop {
                     result.client_request_id = new_request_id();
                     let request = ClosePositionRequest {
                         position_id: result.position_id.clone(),
@@ -274,11 +278,12 @@ impl TradeLockerSugar {
                     };
                     result.outcome = match here.account().position_close(request).await {
                         Ok(command) => {
-                            unknown = command.state() == CommandState::ExecutionUnknown;
+                            stop = command.state() == CommandState::ExecutionUnknown;
                             CloseOutcome::Answered(Box::new(command))
                         }
                         Err(error) => {
-                            unknown = matches!(error, Error::TradeOutcomeUnknown(_));
+                            stop = matches!(error, Error::TradeOutcomeUnknown(_) | Error::Closed)
+                                || error.code() == "CONNECTION_REUSED";
                             if matches!(error, Error::InvalidArgument(_) | Error::Closed) {
                                 result.client_request_id.clear(); // nothing was sent
                             }
@@ -289,7 +294,7 @@ impl TradeLockerSugar {
                 results.push(result);
             }
             Ok(results)
-        }
+        })
     }
 
     fn market(
@@ -297,14 +302,17 @@ impl TradeLockerSugar {
         symbol: &str,
         side: Side,
         units: Decimal,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let options = OrderOptions::default();
         self.service
             .order(symbol, side, OrderType::Market, units, options)
     }
 }
 
-async fn close(service: &TradeLockerService, mut request: ClosePositionRequest) -> Result<Command> {
+async fn close(
+    service: &TradeLockerService,
+    mut request: ClosePositionRequest,
+) -> Result<SentCommand> {
     if request.position_id.trim().is_empty() {
         return Err(Error::InvalidArgument("the position id is empty".into()));
     }

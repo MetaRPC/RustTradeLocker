@@ -1,15 +1,16 @@
 //! Raw requests and replies, without the service layer. Sends no orders. Run: cargo run --example low_level
 
-mod common;
+pub mod common;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use common::Stop;
 use metarpc_tradelocker::proto::{BarsRequest, HistoryRequest};
 use metarpc_tradelocker::TradeLockerAccount;
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
-pub async fn run(account: &TradeLockerAccount) -> common::Result<()> {
+async fn read(account: &TradeLockerAccount) -> common::Result<()> {
     let capabilities = account.get_capabilities().await?;
     let types = capabilities.order_types.join(", ");
     println!("{}: order types {types}", capabilities.provider);
@@ -44,7 +45,14 @@ pub async fn run(account: &TradeLockerAccount) -> common::Result<()> {
     Ok(())
 }
 
+pub async fn run(account: &TradeLockerAccount, stop: &Stop) -> common::Result<()> {
+    match stop.or(read(account)).await {
+        Some(result) => result,
+        None => Err("Stopped.".into()),
+    }
+}
+
 #[tokio::main]
-async fn main() -> std::process::ExitCode {
-    common::start(run).await
+async fn main() {
+    common::start(run).await;
 }

@@ -40,6 +40,11 @@ pub struct State {
     pub silent_streams: u32,
     pub fail_all: Option<Code>,
     pub connect_failures: u32,
+    pub connect_refusals: u32,
+    pub disconnect_delay: Duration,
+    /// Events the next stream sends at once: for OnQuotes pairs of symbol and bid, for OnAccount a number.
+    pub quote_burst: Vec<(&'static str, &'static str)>,
+    pub account_burst: u64,
     pub no_connection: bool,
     /// The id a trial connection gets whatever was asked for.
     pub own_connection_id: Option<&'static str>,
@@ -62,8 +67,13 @@ pub struct State {
     pub symbols_delay: Duration,
     pub summary_failure: Option<(Code, &'static str)>,
     pub positions: Vec<Position>,
-    /// Positions that appear when an order is sent.
+    /// A close takes its position away, also when its answer is lost.
+    pub close_works: bool,
+    /// Positions that appear, change or (with the quantity 0) go away when an order is sent.
     pub new_positions: Vec<Position>,
+    /// Connections that Disconnect got through to, and ones it answers are gone.
+    pub closed: Vec<String>,
+    pub gone: Vec<String>,
     accounts: HashMap<String, String>,
     trades: HashMap<String, String>,
 }
@@ -145,21 +155,33 @@ impl Fake {
         request: Request<T>,
     ) -> Reply<Command> {
         let connection = connection(&request);
+        let body: &dyn Any = request.get_ref();
+        let closing = body.downcast_ref::<ClosePositionRequest>();
+        let closing = closing.map(|r| r.position_id.clone());
         self.note(operation, request);
         self.started.notify_one();
         let delay = self.state().trade_delay;
         tokio::time::sleep(delay).await;
         let mut s = self.state();
         s.trades.insert(format!("{operation}:{id}"), connection);
-        if let Some((code, detail)) = s.trade_script.pop_front().flatten() {
+        let failure = s.trade_script.pop_front().flatten();
+        let refused = failure.is_some_and(|(code, _)| code == Code::FailedPrecondition);
+        if let (Some(id), true, false) = (closing, s.close_works, refused) {
+            s.positions.retain(|p| p.id != id);
+        }
+        if let Some((code, detail)) = failure {
             return Err(Status::new(code, detail));
         }
         if let Some(code) = s.trade_failure {
             return Err(Status::new(code, s.trade_detail));
         }
         if operation == "OrderSend" {
-            let new = std::mem::take(&mut s.new_positions);
-            s.positions.extend(new);
+            for new in std::mem::take(&mut s.new_positions) {
+                s.positions.retain(|p| p.id != new.id);
+                if new.quantity.as_ref().is_some_and(|q| q.value != "0") {
+                    s.positions.push(new);
+                }
+            }
         }
         Ok(Response::new(Command {
             client_request_id: id,
@@ -218,6 +240,10 @@ impl Connection for Fake {
             return Err(Status::not_found("GRANT_NOT_FOUND: sign in again"));
         }
         let mut s = self.state();
+        if s.connect_refusals > 0 {
+            s.connect_refusals -= 1;
+            return Err(Status::resource_exhausted("AUTHORITY_BUSY: wait"));
+        }
         let id = s.own_connection_id.unwrap_or(&asked).to_string();
         s.accounts.insert(id.clone(), request.account_id.clone());
         if s.connect_failures > 0 {
@@ -257,7 +283,15 @@ impl Connection for Fake {
     }
 
     async fn disconnect(&self, r: Request<Empty>) -> Reply<Empty> {
+        let id = connection(&r);
         self.saw("Disconnect", r)?;
+        self.started.notify_one();
+        let delay = self.state().disconnect_delay;
+        tokio::time::sleep(delay).await;
+        self.state().closed.push(id.clone());
+        if self.state().gone.contains(&id) {
+            return Err(Status::not_found("TERMINAL_INSTANCE_NOT_FOUND: gone"));
+        }
         Ok(Response::new(Empty {}))
     }
 }
@@ -448,6 +482,23 @@ impl SubscriptionService for Fake {
         if silent {
             return Ok(Response::new(Box::pin(futures_util::stream::pending())));
         }
+        let burst = std::mem::take(&mut self.state().quote_burst);
+        if !burst.is_empty() {
+            let event = |(sequence, (symbol, bid)): (usize, (&str, &str))| StreamEvent {
+                sequence: sequence as u64,
+                quote: Some(Quote {
+                    symbol_id: symbol.into(),
+                    bid: decimal(bid),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let events: Vec<_> = burst.into_iter().enumerate().map(event).map(Ok).collect();
+            let open = futures_util::stream::pending();
+            return Ok(Response::new(Box::pin(
+                tokio_stream::iter(events).chain(open),
+            )));
+        }
         let quote = Quote {
             symbol_id: request.symbol_ids[0].clone(),
             ..Default::default()
@@ -481,6 +532,17 @@ impl SubscriptionService for Fake {
         let id = connection(&r);
         self.saw("OnAccount", r)?;
         self.stream_state()?;
+        let burst = std::mem::take(&mut self.state().account_burst);
+        if burst > 0 {
+            let event = |sequence| StreamEvent {
+                sequence,
+                ..Default::default()
+            };
+            let events: Vec<_> = (1..=burst).map(event).map(Ok).collect();
+            let end = Err(Status::unavailable("SERVICE_STARTING: wait"));
+            let events = tokio_stream::iter(events).chain(tokio_stream::iter([end]));
+            return Ok(Response::new(Box::pin(events)));
+        }
         let account = AccountSummaryReply {
             account_id: self.state().accounts.get(&id).cloned().unwrap_or_default(),
             ..Default::default()
@@ -565,6 +627,10 @@ pub fn start() -> (Fake, Server) {
             silent_streams: 0,
             fail_all: None,
             connect_failures: 0,
+            connect_refusals: 0,
+            disconnect_delay: Duration::ZERO,
+            quote_burst: Vec::new(),
+            account_burst: 0,
             no_connection: false,
             own_connection_id: None,
             trade_failure: None,
@@ -591,6 +657,9 @@ pub fn start() -> (Fake, Server) {
                 position("p9", "7", "buy", "3000"),
             ],
             new_positions: Vec::new(),
+            close_works: false,
+            closed: Vec::new(),
+            gone: Vec::new(),
             accounts: HashMap::new(),
             trades: HashMap::new(),
         })),

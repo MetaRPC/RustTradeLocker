@@ -10,11 +10,16 @@ let Some(position) = &fill.position else {
     println!("{}: no position was found. One may be open: check!", fill.command.state().as_str_name());
     return Ok(());
 };
+let units = fill.filled.filter(|_| !fill.existed_before).ok_or("the order changed an older position: do not touch it")?;
 let command = sugar.protect(&position.id, Some(Decimal::new(105, 2)), None).await?;
 service.wait_for_result(&command).await?;
-let command = sugar.close(&position.id, None).await?;
+let command = sugar.close(&position.id, Some(units)).await?; // only what this order bought
 service.wait_for_result(&command).await?;
 ```
+
+Look at `service.positions(Some("EURUSD"))` before you buy: if there is a position already, a netting account adds to it.
+If the stop loss is refused, still close. Never send a close again whose outcome is unknown. The trading example does all of this, and it
+prints `WARNING: position <id> may still be open` on every way out until the position is confirmed closed.
 
 TradeLocker also accepts the stop loss together with the order, so the position is never without one:
 
@@ -87,7 +92,9 @@ if tokio::time::timeout(limit, sugar.buy_market("EURUSD", 1000)).await.is_err() 
 ```
 
 They are kept in memory until you take them. A better way to limit the time is `call_timeout` on the builder: it returns the error.
-`account.sent_trades()` lists every trade this object sent.
+`account.sent_trades()` lists the trades this object sent, with their answers.
+
+Stopping always wins: after you drop a future or abort a task, the SDK sends nothing more.
 
 If your program may stop in the middle of a trade, choose the request id first and store it with the connection id:
 
@@ -104,4 +111,6 @@ let found = service.resolve_outcome(&lost).await?;
 ## Request ids
 
 Every trade carries a `client_request_id` of 8 to 100 characters (`A-Z a-z 0-9 _ -`). The SDK makes one when you give none. The service
-recognises a request it already has only on the same connection id. Every error of a trading call names it: `error.client_request_id()`.
+recognises a request it already has only on the same connection id. An answer (`SentCommand`) knows its connection. A plain `Command` does
+not: if you used one request id on several connections, you get `AMBIGUOUS_REQUEST_ID` and say which one with
+`Unresolved::from(&command).at_connection(id)`. Every error of a trading call names it: `error.client_request_id()`.

@@ -36,6 +36,22 @@ block. If it panics, the panic is caught and the stream goes on. `reconnects()` 
 A stream stays on the connection it was made on. If that connection is closed, it ends with `TERMINAL_INSTANCE_NOT_FOUND`.
 Any other error is also returned once and ends the stream.
 
+## Slow loops
+
+When your loop is slower than the stream, older events are left out. You get the newest list from `on_trade` and `on_account`, and the
+newest price of each symbol from `on_quotes`. `timestamp_ms` says how old an event is. If you do not read for very long, the service ends the
+stream and it opens again.
+
 ## Stopping
 
-Drop the stream, or call `account.close()` from anywhere. Both are quiet: there is no error.
+Drop the stream, use a `stopper()`, or call `account.close()`. All are quiet: there is no error.
+
+```rust
+let mut events = account.on_account();
+let stopper = events.stopper(); // for another task, thread or signal handler
+tokio::select! {
+    _ = tokio::signal::ctrl_c() => {}
+    event = events.next() => println!("{}", event.is_some()),
+}
+stopper.stop();
+```

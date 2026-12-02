@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use metarpc_tradelocker::{
     dec, to_decimal, ApiException, BidAsk, CloseOutcome, Decimal, Error, OrderOptions, OrderType,
-    Side, StatusCode, TradeLockerAccount, TradeLockerService, TradeLockerSugar,
+    SentCommand, Side, StatusCode, TradeLockerAccount, TradeLockerService, TradeLockerSugar,
     TradeOutcomeUnknown,
 };
 use pb::*;
@@ -97,7 +97,7 @@ fn d(text: &str) -> Decimal {
 }
 
 /// One of the five trading calls.
-async fn trade(account: &TradeLockerAccount, operation: &str) -> Result<Command, Error> {
+async fn trade(account: &TradeLockerAccount, operation: &str) -> Result<SentCommand, Error> {
     match operation {
         "OrderSend" => {
             let request = market();
@@ -150,7 +150,7 @@ fn protect() -> ModifyPositionRequest {
     }
 }
 
-fn lost(result: Result<Command, Error>) -> TradeOutcomeUnknown {
+fn lost(result: Result<SentCommand, Error>) -> TradeOutcomeUnknown {
     match result {
         Err(Error::TradeOutcomeUnknown(lost)) => lost,
         other => panic!("expected TradeOutcomeUnknown, got {other:?}"),
@@ -289,16 +289,507 @@ async fn every_open_connection_can_be_closed() {
     assert_eq!(b.fake.state().header("Disconnect", "id").unwrap(), first);
     assert_eq!(b.account.connection_ids(), [b.account.id()]);
     b.account.connect("42").await.unwrap();
-    b.account.disconnect_all().await.unwrap();
+    assert!(b.account.disconnect_all().await.is_empty());
     assert!(b.account.connection_ids().is_empty());
     assert_eq!(b.fake.state().count("Disconnect"), 3);
     // One that fails stays in the list, and the others are tried too.
     b.account.connect("42").await.unwrap();
     b.account.connect("43").await.unwrap();
     b.fake.state().fail_all = Some(StatusCode::Unavailable);
-    refused(b.account.disconnect_all().await);
-    assert_eq!(b.account.connection_ids().len(), 2);
+    let failed = b.account.disconnect_all().await;
+    let ids: Vec<String> = failed.iter().map(|f| f.connection_id.clone()).collect();
+    assert_eq!(ids, b.account.connection_ids());
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].error.code(), "SERVICE_STARTING");
+    assert_eq!(failed[0].error.connection_id(), Some(&*ids[0]));
     assert_eq!(b.fake.state().count("Disconnect"), 5);
+}
+
+#[tokio::test]
+async fn a_connection_that_is_gone_counts_as_closed() {
+    let b = bench();
+    sign_in(&b.account).await;
+    let first = b.account.id();
+    b.account.connect("43").await.unwrap();
+    b.fake.state().gone.push(first.clone());
+    assert!(b.account.disconnect_all().await.is_empty());
+    assert!(b.account.connection_ids().is_empty());
+    assert_eq!(b.fake.state().closed.len(), 2);
+}
+
+#[tokio::test]
+async fn a_disconnect_goes_on_when_its_future_is_dropped() {
+    let b = bench();
+    sign_in(&b.account).await;
+    b.fake.state().disconnect_delay = Duration::from_millis(300);
+    let account = b.account.clone();
+    let task = tokio::spawn(async move { account.disconnect().await });
+    b.fake.started.notified().await;
+    task.abort();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(b.fake.state().closed, [b.account.id()]);
+    assert!(b.account.connection_ids().is_empty());
+}
+
+#[tokio::test]
+async fn a_disconnect_takes_at_most_its_short_limit() {
+    let b = bench();
+    sign_in(&b.account).await;
+    b.fake.state().disconnect_delay = Duration::from_secs(60);
+    let builder = TradeLockerAccount::builder().grpc_server(&b.server.address);
+    let limit = Duration::from_millis(300);
+    let account = builder.call_timeout(limit).build().unwrap();
+    let e = refused(account.disconnect_from(b.account.id()).await);
+    assert_eq!(e.status_code, StatusCode::DeadlineExceeded);
+}
+
+#[tokio::test]
+async fn a_guard_disconnects_when_the_task_is_aborted_or_panics() {
+    for panics in [false, true] {
+        let b = bench();
+        sign_in(&b.account).await;
+        let account = b.account.clone();
+        let task = tokio::spawn(async move {
+            let _guard = account.disconnect_guard();
+            assert!(!panics, "a mistake of the caller");
+            std::future::pending::<()>().await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort();
+        assert!(task.await.is_err());
+        assert_eq!(b.fake.state().closed, [b.account.id()], "{panics}");
+        assert!(b.account.connection_ids().is_empty());
+    }
+}
+
+#[test]
+fn a_guard_disconnects_when_the_runtime_shuts_down() {
+    let (fake, server) = fake::start();
+    let account = account_at(&server.address);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(sign_in(&account));
+    let in_task = account.clone();
+    runtime.spawn(async move {
+        let _guard = in_task.disconnect_guard();
+        std::future::pending::<()>().await;
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    drop(runtime);
+    assert_eq!(fake.state().closed, [account.id()]);
+}
+
+#[tokio::test]
+async fn a_finished_guard_does_nothing_more() {
+    let b = bench();
+    sign_in(&b.account).await;
+    assert!(b.account.disconnect_guard().finish().await.is_empty());
+    assert_eq!(b.fake.state().count("Disconnect"), 1);
+    drop(b.account.disconnect_guard()); // nothing is open
+    assert_eq!(b.fake.state().count("Disconnect"), 1);
+}
+
+#[tokio::test]
+async fn a_refused_connect_forgets_only_an_id_it_made() {
+    let b = bench();
+    // It made the id: forgotten.
+    b.fake.state().connect_refusals = 1;
+    let e = b.account.connect_with_grant("42", "grant-1").await;
+    let e = e.unwrap_err();
+    assert_eq!(e.code(), "AUTHORITY_BUSY");
+    let tried = b.fake.state().header("Connect", "id").unwrap();
+    assert_eq!(e.connection_id(), Some(&*tried));
+    assert!(b.account.connection_ids().is_empty());
+    // The id comes from a lost Connect, which may be open: kept, and used again.
+    b.fake.state().connect_failures = 1;
+    let e = b.account.connect_with_grant("42", "grant-1").await;
+    let lost = e.unwrap_err().connection_id().unwrap().to_string();
+    b.fake.state().connect_refusals = 1;
+    let e = b.account.connect_with_grant("42", "grant-1").await;
+    assert_eq!(e.unwrap_err().connection_id(), Some(&*lost));
+    assert_eq!(b.account.connection_ids(), std::slice::from_ref(&lost));
+    let data = b.account.connect_with_grant("42", "grant-1").await.unwrap();
+    assert_eq!(data.id, lost);
+    // An id of the caller that is open already: kept.
+    let builder = TradeLockerAccount::builder().grpc_server(&b.server.address);
+    let account = builder.id(GUID).build().unwrap();
+    account.connect_with_grant("42", "grant-1").await.unwrap();
+    b.fake.state().connect_refusals = 1;
+    let e = account.connect_with_grant("43", "grant-1").await;
+    assert_eq!(e.unwrap_err().connection_id(), Some(GUID));
+    assert_eq!(account.connection_ids(), [GUID]);
+    assert!(account.disconnect_all().await.is_empty());
+    assert_eq!(b.fake.state().closed, [GUID]);
+}
+
+#[tokio::test]
+async fn lost_connects_of_several_accounts_are_all_remembered() {
+    let b = bench();
+    b.fake.state().connect_failures = 2;
+    for account in ["42", "43"] {
+        refused(b.account.connect_with_grant(account, "grant-1").await);
+    }
+    let ids = b.account.connection_ids();
+    assert_eq!(ids.len(), 2);
+    for (account, id) in ["42", "43"].iter().zip(&ids) {
+        let data = b.account.connect_with_grant(*account, "grant-1").await;
+        assert_eq!(data.unwrap().id, *id);
+    }
+    assert_eq!(b.account.connection_ids(), ids);
+    // A lost id that was disconnected is not used again.
+    b.fake.state().connect_failures = 1;
+    refused(b.account.connect_with_grant("42", "grant-1").await);
+    let lost = b.account.connection_ids().pop().unwrap();
+    b.account.disconnect_from(lost.as_str()).await.unwrap();
+    let data = b.account.connect_with_grant("42", "grant-1").await.unwrap();
+    assert_ne!(data.id, lost);
+}
+
+// -------------------------------------------------------------------- one id, two broker accounts
+
+/// An account with a fixed id, connected to broker account 42.
+async fn reusable(b: &Bench) -> TradeLockerAccount {
+    let builder = TradeLockerAccount::builder().grpc_server(&b.server.address);
+    let account = builder.id(GUID).build().unwrap();
+    account.connect_with_grant("42", "grant-1").await.unwrap();
+    account
+}
+
+async fn use_again(account: &TradeLockerAccount, broker_account: &str) {
+    account.disconnect().await.unwrap();
+    let again = account.connect_with_grant(broker_account, "grant-1");
+    assert_eq!(again.await.unwrap().id, GUID);
+}
+
+#[tokio::test]
+async fn a_reused_id_does_not_keep_the_symbols_of_the_old_account() {
+    let b = bench();
+    let account = reusable(&b).await;
+    let sugar = TradeLockerSugar::from(account.clone());
+    let symbol_id = || {
+        b.fake
+            .state()
+            .request::<PlaceOrderRequest>("OrderSend")
+            .symbol_id
+    };
+    sugar.buy_market("EURUSD", 1).await.unwrap();
+    assert_eq!(symbol_id(), "7");
+    use_again(&account, "43").await;
+    sugar.buy_market("EURUSD", 1).await.unwrap();
+    assert_eq!(symbol_id(), "41");
+    assert_eq!(
+        sugar.service().quote("XAUUSD").await.unwrap().bid,
+        Some(d("1.10001"))
+    );
+    let sent: SymbolRequest = b.fake.state().request("Quote");
+    assert_eq!(sent.symbol_id, "7");
+}
+
+#[tokio::test]
+async fn what_was_started_on_a_reused_id_ends_with_a_clear_error() {
+    let b = bench();
+    let account = reusable(&b).await;
+    let sugar = TradeLockerSugar::from(account.clone());
+    let first = sugar.buy_market("EURUSD", 1).await.unwrap();
+    b.fake.state().end_streams = 1;
+    let mut quotes = account.on_quotes(["7"]);
+    quotes.next().await.unwrap().unwrap();
+    let order = sugar.buy_market("EURUSD", 1);
+    let close = sugar.close("p1", None);
+    let read = account.account_summary();
+    let repair = account.reconnect(true);
+    let copy = account.at_connection(GUID);
+    use_again(&account, "43").await;
+    b.fake.state().forget_calls();
+    assert_eq!(order.await.unwrap_err().code(), "CONNECTION_REUSED");
+    assert_eq!(close.await.unwrap_err().code(), "CONNECTION_REUSED");
+    assert_eq!(read.await.unwrap_err().code(), "CONNECTION_REUSED");
+    assert_eq!(repair.await.unwrap_err().code(), "CONNECTION_REUSED");
+    let e = copy.order_cancel(cancel()).await.unwrap_err();
+    assert_eq!(e.code(), "CONNECTION_REUSED");
+    assert!(e.client_request_id().is_some());
+    let e = quotes.next().await.unwrap().unwrap_err();
+    assert_eq!(e.code(), "CONNECTION_REUSED");
+    assert!(quotes.next().await.is_none());
+    let e = sugar.service().wait_for_result(&first).await.unwrap_err();
+    assert_eq!(e.code(), "CONNECTION_REUSED");
+    assert!(b.fake.state().calls().is_empty());
+    // A stream that the service keeps alive on the reused id ends too, at once.
+    let account = reusable(&b).await;
+    let mut kept = account.on_quotes(["7"]);
+    kept.next().await.unwrap().unwrap();
+    let again = account.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        use_again(&again, "43").await;
+    });
+    let limit = Duration::from_secs(5);
+    let end = tokio::time::timeout(limit, kept.next()).await;
+    let e = end.expect("it went on").unwrap().unwrap_err();
+    assert_eq!(e.code(), "CONNECTION_REUSED");
+    assert!(kept.next().await.is_none());
+    let mut kept = account.on_account();
+    kept.next().await.unwrap().unwrap();
+    use_again(&account, "42").await;
+    assert_eq!(
+        kept.next().await.unwrap().unwrap_err().code(),
+        "CONNECTION_REUSED"
+    );
+    let sugar = TradeLockerSugar::from(account.clone());
+    use_again(&account, "43").await;
+    // The same account again is no reuse.
+    let order = sugar.buy_market("EURUSD", 1);
+    use_again(&account, "43").await;
+    order.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_same_request_id_on_two_connections_is_not_mixed_up() {
+    let b = bench();
+    sign_in(&b.account).await;
+    let mut order = cancel();
+    order.client_request_id = "signal-0001".into();
+    let first = b.account.order_cancel(order.clone()).await.unwrap();
+    b.account.connect("43").await.unwrap();
+    let second = b.account.order_cancel(order.clone()).await.unwrap();
+    assert_ne!(first.connection_id, second.connection_id);
+    for sent in [&first, &second] {
+        let found = b.service.wait_for_result(sent).await.unwrap();
+        assert_eq!(found.connection_id, sent.connection_id);
+        let asked = b.fake.state().header("GetCommand", "id").unwrap();
+        assert_eq!(asked, sent.connection_id);
+    }
+    // A plain command does not know where it was sent: never guess.
+    b.fake.state().forget_calls();
+    let plain: Command = first.clone().into();
+    let e = refused(b.service.wait_for_result(&plain).await);
+    assert_eq!(e.code, "AMBIGUOUS_REQUEST_ID");
+    assert_eq!(e.client_request_id.as_deref(), Some("signal-0001"));
+    let nowhere = TradeOutcomeUnknown::new("OrderCancel", "signal-0001", "");
+    let e = refused(b.service.resolve_outcome(&nowhere).await);
+    assert_eq!(e.code, "AMBIGUOUS_REQUEST_ID");
+    assert!(b.fake.state().calls().is_empty());
+    let place =
+        metarpc_tradelocker::Unresolved::from(&plain).at_connection(first.connection_id.as_str());
+    let found = b.service.wait_for_result(place).await.unwrap();
+    assert_eq!(found.connection_id, first.connection_id);
+    // The same id twice on one connection is fine.
+    b.account.order_cancel(order).await.unwrap();
+    b.service.wait_for_result(&second).await.unwrap();
+}
+
+// -------------------------------------------------------------------- stopping
+
+#[tokio::test]
+async fn a_loop_that_is_stopped_sends_no_further_trade() {
+    let b = bench();
+    b.service.symbol("EURUSD").await.unwrap();
+    b.fake.state().trade_delay = Duration::from_millis(300);
+    let sugar = b.sugar.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            sugar.close_all(None).await.unwrap();
+            sugar.buy_market("EURUSD", 1).await.unwrap();
+        }
+    });
+    b.fake.started.notified().await;
+    b.fake.started.notified().await; // the second close is on its way
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(b.fake.state().count("OrderSend"), 0);
+    assert_eq!(b.fake.state().count("PositionClose"), 2);
+    // Nothing is lost: the first close with its answer, the second as unknown.
+    let sent = b.account.sent_trades();
+    assert_eq!(sent.len(), 2);
+    let answer = sent[0].answer.as_ref().unwrap();
+    assert_eq!(answer.client_request_id, sent[0].client_request_id);
+    assert!(sent[1].answer.is_none());
+    let dropped = b.account.take_dropped_trades();
+    assert_eq!(dropped[0].client_request_id, sent[1].client_request_id);
+}
+
+#[tokio::test]
+async fn closing_the_account_stops_close_all() {
+    let b = bench();
+    b.fake.state().trade_delay = Duration::from_millis(300);
+    let task = tokio::spawn(b.sugar.close_all(None));
+    b.fake.started.notified().await;
+    b.account.close();
+    let results = task.await.unwrap().unwrap();
+    assert!(matches!(results[0].outcome, CloseOutcome::Answered(_)));
+    assert!(matches!(
+        &results[1].outcome,
+        CloseOutcome::Failed(Error::Closed)
+    ));
+    assert!(matches!(results[2].outcome, CloseOutcome::NotAttempted));
+    assert_eq!(b.fake.state().count("PositionClose"), 1);
+}
+
+#[tokio::test]
+async fn closing_the_account_keeps_the_request_id_of_a_sent_order() {
+    let b = bench();
+    b.service.symbol("EURUSD").await.unwrap();
+    b.fake.state().command_state = CommandState::Submitted;
+    let task = tokio::spawn(b.sugar.buy_market_and_wait("EURUSD", 1));
+    b.fake.started.notified().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    b.account.close();
+    let Err(Error::TradeOutcomeUnknown(e)) = task.await.unwrap() else {
+        panic!("no TradeOutcomeUnknown")
+    };
+    let sent: PlaceOrderRequest = b.fake.state().request("OrderSend");
+    assert_eq!(e.client_request_id, sent.client_request_id);
+    assert!(e.source().is_some());
+    let result = b.service.resolve_outcome(&e).await;
+    assert!(matches!(result, Err(Error::TradeOutcomeUnknown(_))));
+    let result = b.service.wait_for_result(&e).await;
+    assert!(matches!(result, Err(Error::TradeOutcomeUnknown(_))));
+    assert!(b.account.take_dropped_trades().is_empty());
+}
+
+#[tokio::test]
+async fn an_error_after_the_order_was_sent_keeps_its_request_id() {
+    let b = bench();
+    // The position that appears has a number nobody can read.
+    b.fake.state().trade_position_id = "n1";
+    b.fake.state().new_positions = vec![fake::position("n1", "7", "buy", "many")];
+    let e = b.sugar.buy_market_and_wait("EURUSD", 1).await.unwrap_err();
+    let Error::TradeOutcomeUnknown(e) = e else {
+        panic!("{e:?}")
+    };
+    let sent: PlaceOrderRequest = b.fake.state().request("OrderSend");
+    assert_eq!(e.client_request_id, sent.client_request_id);
+}
+
+#[tokio::test]
+async fn dropping_buy_and_wait_after_the_order_was_sent_keeps_its_request_id() {
+    let b = bench();
+    b.fake.state().command_state = CommandState::Submitted;
+    let limit = Duration::from_millis(1500);
+    let order = b.sugar.buy_market_and_wait("EURUSD", 1);
+    assert!(tokio::time::timeout(limit, order).await.is_err());
+    let sent: PlaceOrderRequest = b.fake.state().request("OrderSend");
+    let dropped = b.account.take_dropped_trades();
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].client_request_id, sent.client_request_id);
+    assert_eq!(b.fake.state().count("OrderSend"), 1);
+}
+
+// -------------------------------------------------------------------- netting
+
+#[tokio::test]
+async fn an_order_can_change_an_older_position() {
+    let b = bench();
+    let position = |side, quantity| vec![fake::position("p1", "7", side, quantity)];
+    b.fake.state().trade_position_id = "p1";
+    // It added 500 to 1000.50.
+    b.fake.state().new_positions = position("buy", "1500.50");
+    let fill = b.sugar.buy_market_and_wait("EURUSD", 500).await.unwrap();
+    assert!(fill.existed_before);
+    assert_eq!(fill.filled, Some(d("500")));
+    assert_eq!(fill.quantity().unwrap(), Some(d("1500.50")));
+    // It went against it: nobody can tell how much was filled.
+    b.fake.state().new_positions = position("buy", "1000");
+    let fill = b.sugar.sell_market_and_wait("EURUSD", 500).await.unwrap();
+    assert!(fill.existed_before);
+    assert_eq!(fill.filled, None);
+    // It grew, but this order was a sell: something else did that.
+    b.fake.state().new_positions = position("buy", "1200");
+    let fill = b.sugar.sell_market_and_wait("EURUSD", 500).await.unwrap();
+    assert!(fill.existed_before);
+    assert_eq!(fill.filled, None);
+    // It turned it around.
+    b.fake.state().new_positions = position("sell", "300");
+    let fill = b.sugar.sell_market_and_wait("EURUSD", 1300).await.unwrap();
+    assert!(fill.existed_before);
+    assert_eq!(fill.filled, None);
+    // Without an id: the only one that changed.
+    b.fake.state().trade_position_id = "";
+    b.fake.state().new_positions = position("sell", "700");
+    let fill = b.sugar.sell_market_and_wait("EURUSD", 400).await.unwrap();
+    assert!(fill.existed_before);
+    assert_eq!(fill.filled, Some(d("400")));
+    // A new one.
+    b.fake.state().new_positions = vec![fake::position("n1", "7", "buy", "500")];
+    let fill = b.sugar.buy_market_and_wait("EURUSD", 500).await.unwrap();
+    assert!(!fill.existed_before);
+    assert_eq!(fill.filled, Some(d("500")));
+}
+
+// -------------------------------------------------------------------- runtimes
+
+#[test]
+fn an_account_works_in_several_runtimes() {
+    let (fake, server) = fake::start();
+    let account = account_at(&server.address);
+    let sugar = TradeLockerSugar::from(account.clone());
+    let run = |work: &dyn Fn(&tokio::runtime::Runtime)| {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        work(&runtime);
+    };
+    run(&|r| r.block_on(sign_in(&account)));
+    run(&|r| {
+        r.block_on(sugar.buy_market("EURUSD", 1)).unwrap();
+    });
+    run(&|r| {
+        r.block_on(account.account_summary()).unwrap();
+    });
+    run(&|r| assert!(r.block_on(account.disconnect_all()).is_empty()));
+    assert_eq!(fake.state().count("OrderSend"), 1);
+    assert_eq!(fake.state().count("Disconnect"), 1);
+}
+
+#[test]
+fn without_a_runtime_nothing_is_sent() {
+    let (fake, server) = fake::start();
+    let account = account_at(&server.address);
+    let sugar = TradeLockerSugar::from(account.clone());
+    let failed = |work: std::pin::Pin<Box<dyn std::future::Future<Output = Error>>>| {
+        futures_util::FutureExt::now_or_never(work).expect("it waited")
+    };
+    let (a, s) = (account.clone(), sugar.clone());
+    let all = [
+        failed(Box::pin(
+            async move { a.account_summary().await.unwrap_err() },
+        )),
+        failed(Box::pin(async move {
+            s.buy_market("EURUSD", 1).await.unwrap_err()
+        })),
+        {
+            let a = account.clone();
+            failed(Box::pin(async move {
+                a.order_cancel(cancel()).await.unwrap_err()
+            }))
+        },
+        {
+            let a = account.clone();
+            failed(Box::pin(async move { a.connect("42").await.unwrap_err() }))
+        },
+        {
+            let a = account.clone();
+            failed(Box::pin(async move {
+                a.disconnect_from("x").await.unwrap_err()
+            }))
+        },
+        {
+            let s = sugar.clone();
+            failed(Box::pin(async move {
+                s.service().resolve_outcome(&stored()).await.unwrap_err()
+            }))
+        },
+        {
+            let a = account.clone();
+            failed(Box::pin(async move {
+                a.on_account().next().await.unwrap().unwrap_err()
+            }))
+        },
+    ];
+    for error in all {
+        assert!(matches!(error, Error::NoRuntime), "{error:?}");
+    }
+    assert!(fake.state().calls().is_empty());
+    assert!(account.connection_ids().is_empty());
+    assert!(account.sent_trades().is_empty());
 }
 
 #[tokio::test]
@@ -369,7 +860,15 @@ async fn the_settings_are_checked() {
     assert!(is_invalid(
         builder().grpc_server("http://example.com").build()
     ));
-    assert!(is_invalid(builder().stream_silence(Duration::ZERO).build()));
+    for bad in [
+        Duration::ZERO,
+        Duration::from_nanos(1),
+        Duration::from_secs(86_401),
+        Duration::MAX,
+    ] {
+        assert!(is_invalid(builder().stream_silence(bad).build()));
+        assert!(is_invalid(builder().call_timeout(bad).build()));
+    }
     assert!(is_invalid(builder().call_timeout(Duration::ZERO).build()));
     assert!(is_invalid(builder().api_key("a\nb").build()));
 }
@@ -402,7 +901,45 @@ async fn debug_output_holds_no_secrets() {
         ..Default::default()
     };
     let service = TradeLockerService::new(account.clone());
+    let guid = GUID.to_string();
+    let data = ConnectionData {
+        id: guid.clone(),
+        ..Default::default()
+    };
+    let repaired = ReconnectData {
+        id: guid.clone(),
+        ..Default::default()
+    };
+    let signed_in = AuthenticationReply {
+        grant_id: "secret-grant".into(),
+        ..Default::default()
+    };
+    let connect = ConnectRequest {
+        grant_id: "secret-grant".into(),
+        ..Default::default()
+    };
+    let lost = TradeOutcomeUnknown::new("OrderSend", "request-1", GUID);
+    let pending = metarpc_tradelocker::Unresolved::from(&lost);
+    let events = account.on_account();
     for text in [
+        format!("{data:?} {data:#?}"),
+        format!(
+            "{:?}",
+            ConnectionReply {
+                data: Some(data.clone())
+            }
+        ),
+        format!(
+            "{:?}",
+            ReconnectReply {
+                data: Some(repaired)
+            }
+        ),
+        format!("{signed_in:?} {connect:?}"),
+        format!("{lost:?} {lost:#?} {lost} {pending:?}"),
+        format!("{:?}", Error::from(lost.clone())),
+        format!("{events:?} {:?}", events.stopper()),
+        format!("{:?}", account.disconnect_guard()),
         format!("{builder:?}"),
         format!("{account:?}"),
         format!("{service:?}"),
@@ -411,6 +948,27 @@ async fn debug_output_holds_no_secrets() {
     ] {
         assert!(!text.contains("secret") && !text.contains(GUID), "{text}");
     }
+}
+
+#[tokio::test]
+async fn debug_output_of_answers_and_errors_holds_no_connection_id() {
+    let b = bench();
+    sign_in(&b.account).await;
+    let id = b.account.id();
+    let sent = b.sugar.buy_market("EURUSD", 1).await.unwrap();
+    let results = b.sugar.close_all(None).await.unwrap();
+    b.fake.state().trade_failure = Some(StatusCode::PermissionDenied);
+    let e = trade(&b.account, "OrderCancel").await.unwrap_err();
+    assert_eq!(e.connection_id(), Some(&*id));
+    b.fake.state().fail_all = Some(StatusCode::Unavailable);
+    let failed = b.account.disconnect_all().await;
+    assert_eq!(failed[0].connection_id, id);
+    let all = format!(
+        "{sent:?} {results:?} {e:?} {e} {failed:?} {:?}",
+        b.account.sent_trades()
+    );
+    assert!(!all.contains(&id) && !all.contains("key-1"), "{all}");
+    assert_eq!(sent.connection_id, id);
 }
 
 // -------------------------------------------------------------------- reads
@@ -1764,8 +2322,7 @@ async fn a_stream_can_be_stopped_by_the_caller() {
     use futures_util::{StreamExt, TryStreamExt};
     let b = bench();
     let events: Vec<StreamEvent> = b.account.on_account().take(3).try_collect().await.unwrap();
-    let sequences: Vec<u64> = events.iter().map(|e| e.sequence).collect();
-    assert_eq!(sequences, [1, 2, 3]);
+    assert!(events.windows(2).all(|e| e[0].sequence < e[1].sequence));
     assert_eq!(b.fake.state().count("OnAccount"), 1);
     let mut endless = b.account.on_account();
     let limit = Duration::from_millis(300);
@@ -1776,16 +2333,93 @@ async fn a_stream_can_be_stopped_by_the_caller() {
 #[tokio::test]
 async fn no_event_is_lost_when_waiting_for_it_is_given_up() {
     let b = bench();
-    let mut events = b.account.on_account();
+    let burst = vec![("7", "1.1"), ("8", "2.1"), ("9", "3.1")];
+    b.fake.state().quote_burst = burst;
+    let mut events = b.account.on_quotes(["7", "8", "9"]);
     let mut seen = Vec::new();
-    while seen.len() < 5 {
-        let wait = tokio::time::timeout(Duration::from_millis(3), events.next());
+    while seen.len() < 3 {
+        let wait = tokio::time::timeout(Duration::from_micros(50), events.next());
         if let Ok(Some(event)) = wait.await {
-            seen.push(event.unwrap().sequence);
+            seen.push(event.unwrap().quote.unwrap().symbol_id);
         }
     }
-    assert_eq!(seen, [1, 2, 3, 4, 5]);
-    assert_eq!(b.fake.state().count("OnAccount"), 1);
+    assert_eq!(seen, ["7", "8", "9"]);
+    assert_eq!(b.fake.state().count("OnQuotes"), 1);
+}
+
+#[tokio::test]
+async fn a_slow_reader_gets_the_newest_events() {
+    let b = bench();
+    let burst: Vec<_> = (0..200)
+        .flat_map(|_| [("7", "1.0"), ("8", "2.0")])
+        .collect();
+    b.fake.state().quote_burst = burst;
+    b.fake
+        .state()
+        .quote_burst
+        .extend([("7", "1.5"), ("8", "2.5"), ("8", "2.6")]);
+    let mut events = b.account.on_quotes(["7", "8"]);
+    let first = events.next().await.unwrap().unwrap().quote.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await; // a slow loop
+    let mut last = HashMap::from([(first.symbol_id, first.bid.unwrap().value)]);
+    let mut read = 0;
+    let limit = Duration::from_millis(300);
+    while let Ok(Some(event)) = tokio::time::timeout(limit, events.next()).await {
+        let quote = event.unwrap().quote.unwrap();
+        last.insert(quote.symbol_id, quote.bid.unwrap().value);
+        read += 1;
+    }
+    assert_eq!((&*last["7"], &*last["8"]), ("1.5", "2.6"));
+    assert!(read < 50, "{read} old prices were handed out");
+    // The newest list, and the end of the subscription is noticed after it.
+    b.fake.state().account_burst = 500;
+    let mut events = b.account.on_account();
+    let mut sequences = Vec::new();
+    while events.reconnects() == 0 {
+        sequences.push(events.next().await.unwrap().unwrap().sequence);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        sequences.contains(&500) && sequences.len() < 20,
+        "{sequences:?}"
+    );
+    assert_eq!(b.fake.state().count("OnAccount"), 2);
+}
+
+#[tokio::test]
+async fn a_stopper_ends_a_stream_quietly_from_anywhere() {
+    let b = bench();
+    for _ in 0..20 {
+        let mut events = b.account.on_account();
+        let stopper = events.stopper();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            stopper.stop();
+            stopper.stop();
+        });
+        let read = async {
+            while let Some(event) = events.next().await {
+                event.unwrap();
+            }
+        };
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, read).await.unwrap();
+        assert!(events.next().await.is_none());
+    }
+    // Also before the first event, and while it waits to subscribe again.
+    let mut events = b.account.on_account();
+    events.stopper().stop();
+    assert!(events.next().await.is_none());
+    let away = (StatusCode::Unavailable, "");
+    b.fake.state().stream_failures = [away; 9].into();
+    let mut events = b.account.on_account();
+    let stopper = events.stopper();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stopper.stop();
+    });
+    assert!(events.next().await.is_none());
+    b.account.symbols().await.unwrap(); // the account goes on
 }
 
 #[tokio::test]
@@ -1865,7 +2499,9 @@ fn a_missing_value_is_none_not_zero() {
 async fn example_quickstart() {
     let b = bench();
     sign_in(&b.account).await;
-    quickstart::run(&b.account).await.unwrap();
+    quickstart::run(&b.account, &quickstart::common::Stop::by_hand())
+        .await
+        .unwrap();
     assert_eq!(b.fake.state().count("AccountSummary"), 1);
     assert_eq!(b.fake.state().count("Quote"), 1);
 }
@@ -1875,7 +2511,8 @@ async fn example_streaming() {
     let b = bench();
     sign_in(&b.account).await;
     let limit = Duration::from_millis(500);
-    streaming::read(&b.account, limit).await.unwrap();
+    let stop = streaming::common::Stop::by_hand();
+    streaming::stream(&b.account, &stop, limit).await.unwrap();
     assert_eq!(b.fake.state().count("OnQuotes"), 1);
 }
 
@@ -1883,39 +2520,204 @@ async fn example_streaming() {
 async fn example_low_level() {
     let b = bench();
     sign_in(&b.account).await;
-    low_level::run(&b.account).await.unwrap();
+    low_level::run(&b.account, &low_level::common::Stop::by_hand())
+        .await
+        .unwrap();
     assert_eq!(b.fake.state().count("Journal"), 1);
     assert_eq!(b.fake.state().count("OrderSend"), 0);
+}
+
+/// Runs the trading example and returns whether it succeeded and what it said. `stop` is set when the call `at` arrives.
+async fn run_trading(b: &Bench, at: Option<&'static str>) -> (bool, Vec<String>) {
+    let said = Mutex::new(Vec::new());
+    let stop = trading::common::Stop::by_hand();
+    let say = |line: String| said.lock().unwrap().push(line);
+    let work = trading::run(&b.account, &stop, &say);
+    let watch = async {
+        while let Some(call) = at {
+            if b.fake.state().count(call) > 0 {
+                stop.now();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let ok = tokio::join!(work, watch).0.is_ok();
+    (ok, said.into_inner().unwrap())
+}
+
+fn warned(said: &[String]) -> bool {
+    said.iter().any(|line| line.starts_with("WARNING"))
+}
+
+/// A fake broker that opens position n1 and closes it.
+fn one_new_position(b: &Bench) {
+    let mut s = b.fake.state();
+    s.positions.clear();
+    s.trade_state = CommandState::Completed;
+    s.trade_position_id = "n1";
+    s.new_positions = vec![fake::position("n1", "7", "buy", "1000")];
+    s.close_works = true;
 }
 
 #[tokio::test]
 async fn example_trading_closes_what_it_opened() {
     let b = bench();
-    sign_in(&b.account).await;
-    b.fake.state().trade_state = CommandState::Completed;
-    trading::run(&b.account).await.unwrap();
+    one_new_position(&b);
+    let (ok, said) = run_trading(&b, None).await;
+    assert!(ok && !warned(&said), "{said:?}");
     let sent: ClosePositionRequest = b.fake.state().request("PositionClose");
-    assert_eq!(sent.position_id, "p9");
-    assert_eq!(b.fake.state().count("OrderSend"), 1);
-    assert_eq!(b.fake.state().count("PositionModify"), 1);
+    assert_eq!(sent.position_id, "n1");
+    assert_eq!(sent.quantity.unwrap().value, "1000");
+    for call in ["OrderSend", "PositionModify", "PositionClose"] {
+        assert_eq!(b.fake.state().count(call), 1, "{call}");
+    }
 }
 
 #[tokio::test]
-async fn example_trading_warns_when_there_is_no_position() {
+async fn example_trading_does_not_touch_an_older_position() {
     let b = bench();
-    sign_in(&b.account).await;
+    let (ok, said) = run_trading(&b, None).await;
+    assert!(!ok && !warned(&said), "{said:?}");
+    assert_eq!(b.fake.state().count("OrderSend"), 0);
+    // One that appears in between, and is changed by the order.
+    let b = bench();
+    one_new_position(&b);
+    b.fake.state().trade_position_id = "p1";
+    b.fake.state().positions = vec![fake::position("p1", "8", "buy", "10000")];
+    b.fake.state().new_positions = vec![fake::position("p1", "8", "buy", "11000")];
+    let (ok, said) = run_trading(&b, None).await;
+    assert!(!ok && warned(&said), "{said:?}");
+    assert_eq!(b.fake.state().count("PositionModify"), 0);
+    assert_eq!(b.fake.state().count("PositionClose"), 0);
+}
+
+#[tokio::test]
+async fn example_trading_warns_on_every_way_out() {
+    // The close is refused, lost, or does not close; the positions cannot be read.
+    let refused = Some((StatusCode::FailedPrecondition, "POSITION_LOCKED"));
+    let lost = Some((StatusCode::Unavailable, ""));
+    for (script, works, warns) in [
+        (vec![None, None, refused], true, true),
+        (vec![None, None, lost], false, true),
+        (vec![None, None, lost], true, false), // it was closed all the same
+        (vec![None, None, None], false, true),
+        (vec![None, refused, None], true, false), // no stop loss: closed all the same
+        (vec![None, lost, None], true, false),
+        (vec![lost], true, true),
+        (vec![refused], true, false), // the buy was refused: nothing is open
+    ] {
+        let b = bench();
+        one_new_position(&b);
+        b.fake.state().close_works = works;
+        b.fake.state().trade_script = script.clone().into();
+        let (_, said) = run_trading(&b, None).await;
+        assert_eq!(warned(&said), warns, "{script:?} {said:?}");
+        assert!(b.fake.state().count("PositionClose") <= 1);
+        assert_eq!(b.fake.state().count("OrderSend"), 1);
+    }
+    // Nothing was filled.
+    let b = bench();
+    one_new_position(&b);
+    b.fake.state().new_positions.clear();
     b.fake.state().trade_position_id = "";
-    trading::run(&b.account).await.unwrap();
-    assert_eq!(b.fake.state().count("OrderSend"), 1);
+    let (ok, said) = run_trading(&b, None).await;
+    assert!(!ok && warned(&said), "{said:?}");
     assert_eq!(b.fake.state().count("PositionClose"), 0);
+    // Rejected: nothing is open.
+    let b = bench();
+    one_new_position(&b);
+    b.fake.state().trade_state = CommandState::Rejected;
+    let (ok, said) = run_trading(&b, None).await;
+    assert!(ok && !warned(&said), "{said:?}");
 }
 
 #[tokio::test]
-async fn example_trading_does_not_send_a_lost_order_again() {
+async fn example_trading_warns_when_it_panics() {
+    use futures_util::FutureExt;
     let b = bench();
-    sign_in(&b.account).await;
-    b.fake.state().trade_failure = Some(StatusCode::Unavailable);
-    trading::run(&b.account).await.unwrap();
-    assert_eq!(b.fake.state().count("OrderSend"), 1);
-    assert_eq!(b.fake.state().count("PositionClose"), 0);
+    one_new_position(&b);
+    let said = Mutex::new(Vec::new());
+    let say = |line: String| {
+        let now = line.starts_with("stop loss");
+        said.lock().unwrap().push(line);
+        assert!(!now, "a mistake");
+    };
+    let stop = trading::common::Stop::by_hand();
+    let work = trading::run(&b.account, &stop, &say);
+    let result = std::panic::AssertUnwindSafe(work).catch_unwind().await;
+    assert!(result.is_err());
+    assert!(warned(
+        &said.into_inner().unwrap_or_else(|e| e.into_inner())
+    ));
+}
+
+#[tokio::test]
+async fn example_trading_stopped_while_protecting_closes_first() {
+    let b = bench();
+    one_new_position(&b);
+    b.fake.state().trade_delay = Duration::from_millis(300);
+    let (ok, said) = run_trading(&b, Some("PositionModify")).await;
+    assert!(ok && !warned(&said), "{said:?}");
+    assert!(said
+        .iter()
+        .any(|line| line.contains("Closing the position first")));
+    assert_eq!(b.fake.state().count("PositionClose"), 1);
+}
+
+#[tokio::test]
+async fn example_trading_stopped_before_the_buy_sends_nothing() {
+    let b = bench();
+    one_new_position(&b);
+    let stop = trading::common::Stop::by_hand();
+    stop.now();
+    let result = trading::run(&b.account, &stop, &|_| {}).await;
+    assert!(result.is_err());
+    assert_eq!(b.fake.state().count("OrderSend"), 0);
+}
+
+#[tokio::test]
+async fn examples_always_disconnect() {
+    for name in ["EMAIL", "PASSWORD", "SERVER"] {
+        std::env::set_var(format!("TRADELOCKER_{name}"), "x");
+    }
+    std::env::set_var("TRADELOCKER_ACCOUNT_NUMBER", "1042");
+    let stop = quickstart::common::Stop::by_hand;
+    let b = bench();
+    quickstart::common::connected(&b.account, &stop(), quickstart::run)
+        .await
+        .unwrap();
+    assert_eq!(b.fake.state().closed.len(), 1);
+    // After an error.
+    let failing =
+        async |_: &TradeLockerAccount, _: &quickstart::common::Stop| Err("a mistake".into());
+    let result = quickstart::common::connected(&b.account, &stop(), failing).await;
+    assert_eq!(result.unwrap_err().to_string(), "a mistake");
+    assert_eq!(b.fake.state().closed.len(), 2);
+    // After a lost Connect.
+    b.fake.state().connect_failures = 1;
+    assert!(
+        quickstart::common::connected(&b.account, &stop(), quickstart::run)
+            .await
+            .is_err()
+    );
+    assert_eq!(b.fake.state().closed.len(), 3);
+    // Stopped before and after the sign-in.
+    let stopped = stop();
+    stopped.now();
+    b.fake.state().forget_calls();
+    assert!(
+        quickstart::common::connected(&b.account, &stopped, quickstart::run)
+            .await
+            .is_err()
+    );
+    assert!(b.fake.state().calls().is_empty());
+    // A panic.
+    let broken = async |_: &TradeLockerAccount, _: &quickstart::common::Stop| panic!("a mistake");
+    let no_stop = stop();
+    let work = quickstart::common::connected(&b.account, &no_stop, broken);
+    let result = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(work));
+    assert!(result.await.is_err());
+    assert_eq!(b.fake.state().closed.len(), 4);
+    assert!(b.account.connection_ids().is_empty());
 }

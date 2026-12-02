@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use rust_decimal::Decimal;
 use tonic::Code;
 
-use super::account::{request_id, TradeLockerAccount};
+use super::account::{request_id, SentCommand, TradeLockerAccount, Where};
 use crate::helpers::error::{ApiException, Error, Result, TradeOutcomeUnknown};
 use crate::helpers::values::{above_zero, dec, to_decimal};
 use crate::proto::{
@@ -23,6 +23,7 @@ pub const WAIT_FOR_RESULT: Duration = Duration::from_secs(45);
 /// How long the service may say "no such command" before that is believed: the request may still be on its way.
 const NO_RECORD_AFTER: Duration = Duration::from_secs(10);
 const SYMBOL_LISTS_KEPT: usize = 32;
+const LONGEST_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Prices of a symbol. `None` means "not available".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,37 +132,84 @@ pub struct OrderOptions {
 #[non_exhaustive]
 pub struct Fill {
     /// The last state of the command. `COMPLETED` means that the processing finished, not that the order was filled.
-    pub command: Command,
-    /// The position. Its quantity is what is really there: it can be less than you asked for, and when the position existed before, it
-    /// is the sum. `None` means that no position was found. Unless the command was rejected, look at your open positions before you decide anything.
+    pub command: SentCommand,
+    /// The position. Its quantity is what is really there now. `None` means that no position was found. Unless the command was rejected,
+    /// look at your open positions before you decide anything.
     pub position: Option<Position>,
+    /// The position was there before this order (a netting account). Then it also holds units that this order did not buy: do not change
+    /// its stop loss, and close only [`filled`](Self::filled) units.
+    pub existed_before: bool,
+    /// The units this order added. `None` means that nobody can tell, for example because the order went against an older position.
+    pub filled: Option<Decimal>,
 }
 
 impl Fill {
-    /// The real size of the position.
+    /// The whole size of the position, with units that were there before.
     pub fn quantity(&self) -> Result<Option<Decimal>> {
         match &self.position {
             Some(position) => to_decimal(&position.quantity),
             None => Ok(None),
         }
     }
+
+    fn new(
+        command: SentCommand,
+        found: Option<Position>,
+        before: &[Position],
+        side: Side,
+    ) -> Result<Self> {
+        let mut fill = Fill {
+            command,
+            position: None,
+            existed_before: false,
+            filled: None,
+        };
+        let Some(position) = found else {
+            return Ok(fill);
+        };
+        let older = before.iter().find(|p| p.id == position.id);
+        fill.existed_before = older.is_some();
+        let now = to_decimal(&position.quantity)?;
+        let was = match older {
+            Some(p) if p.side == position.side => to_decimal(&p.quantity)?,
+            Some(_) => None,
+            None => Some(Decimal::ZERO),
+        };
+        if let (Some(now), Some(was), true) = (now, was, position.side == side.as_str()) {
+            fill.filled = now.checked_sub(was).filter(|units| *units > Decimal::ZERO);
+        }
+        fill.position = Some(position);
+        Ok(fill)
+    }
 }
 
-/// A trade to ask about: a [`TradeOutcomeUnknown`] or a [`Command`] that has no final state yet.
+/// A trade to ask about: a [`TradeOutcomeUnknown`], or a [`SentCommand`] or [`Command`] that has no final state yet.
 #[derive(Debug, Clone)]
 pub struct Unresolved {
     lost: TradeOutcomeUnknown,
-    has_connection: bool,
     last: Option<Command>,
+}
+
+impl Unresolved {
+    /// Says which connection the trade was sent on. A plain [`Command`] does not know it.
+    pub fn at_connection(mut self, connection_id: impl Into<String>) -> Self {
+        self.lost.connection_id = connection_id.into();
+        self
+    }
 }
 
 impl From<&TradeOutcomeUnknown> for Unresolved {
     fn from(lost: &TradeOutcomeUnknown) -> Self {
         Unresolved {
             lost: lost.clone(),
-            has_connection: true,
             last: None,
         }
+    }
+}
+
+impl From<&SentCommand> for Unresolved {
+    fn from(sent: &SentCommand) -> Self {
+        Unresolved::from(&sent.command).at_connection(sent.connection_id.as_str())
     }
 }
 
@@ -173,7 +221,6 @@ impl From<&Command> for Unresolved {
         );
         Unresolved {
             lost: TradeOutcomeUnknown::new(operation, id, ""),
-            has_connection: false,
             last: Some(command.clone()),
         }
     }
@@ -185,10 +232,10 @@ impl From<&Command> for Unresolved {
 #[derive(Clone)]
 pub struct TradeLockerService {
     account: TradeLockerAccount,
-    symbols: Arc<Mutex<HashMap<String, SymbolSlot>>>,
+    symbols: Arc<Mutex<HashMap<(String, u64), SymbolSlot>>>,
 }
 
-/// The symbol list of one connection.
+/// The symbol list of one connection, between one connect and the next connect or disconnect.
 type SymbolSlot = Arc<tokio::sync::Mutex<Option<Arc<SymbolList>>>>;
 
 struct SymbolList {
@@ -265,7 +312,10 @@ impl TradeLockerService {
 
     /// A copy that stays on the connection in use now.
     pub(crate) fn here(&self) -> Self {
-        self.at_connection(self.account.id())
+        TradeLockerService {
+            account: self.account.here(),
+            symbols: self.symbols.clone(),
+        }
     }
 
     /// Account balance, or `None` when not available.
@@ -283,7 +333,8 @@ impl TradeLockerService {
     /// Finds an instrument of this connection by name (for example EURUSD) or id.
     ///
     /// The exact name comes first, then a name in any case, then the id. When several names fit in any case it is the error
-    /// `SYMBOL_AMBIGUOUS`. The list is kept per connection and read once more when the symbol is not in it.
+    /// `SYMBOL_AMBIGUOUS`. The list is kept for one connection until the next connect or disconnect of it, and read once more when the
+    /// symbol is not in it.
     pub fn symbol(
         &self,
         name_or_id: &str,
@@ -301,13 +352,17 @@ impl TradeLockerService {
         if wanted.trim().is_empty() {
             return Err(missing());
         }
+        self.account.still_the_same()?;
         let slot = {
             let mut lists = self.symbols.lock().unwrap_or_else(|e| e.into_inner());
             let id = self.account.id();
-            if lists.len() >= SYMBOL_LISTS_KEPT && !lists.contains_key(&id) {
+            let key = (self.account.generation(&id), id);
+            let key = (key.1, key.0);
+            lists.retain(|(id, generation), _| *id != key.0 || *generation == key.1);
+            if lists.len() >= SYMBOL_LISTS_KEPT && !lists.contains_key(&key) {
                 lists.clear();
             }
-            lists.entry(id).or_default().clone()
+            lists.entry(key).or_default().clone()
         };
         let mut list = slot.lock().await;
         if let Some(list) = list.as_ref() {
@@ -409,7 +464,7 @@ impl TradeLockerService {
         order_type: OrderType,
         quantity: impl Into<Decimal>,
         options: OrderOptions,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let here = self.here();
         let request = prepare(side, order_type, quantity.into(), options);
         let symbol = symbol.to_string();
@@ -424,7 +479,7 @@ impl TradeLockerService {
         &self,
         mut request: PlaceOrderRequest,
         symbol: Result<Instrument>,
-    ) -> Result<Command> {
+    ) -> Result<SentCommand> {
         // Every error of a trade names its request id, also when the symbol could not be read.
         request.symbol_id = symbol.map_err(|e| e.about(&request.client_request_id))?.id;
         self.account.order_send(request).await
@@ -432,7 +487,11 @@ impl TradeLockerService {
 
     /// Places a market order, waits for its result and finds the position.
     ///
-    /// The order is sent exactly once. Everything after that only reads. `options.price` must be `None`.
+    /// The order is sent exactly once. Everything after that only reads, and everything that goes wrong after it (also closing the account)
+    /// is the error [`TradeOutcomeUnknown`] with the request id. When you drop the future after the order was sent, the trade is in
+    /// [`take_dropped_trades`](TradeLockerAccount::take_dropped_trades). `options.price` must be `None`.
+    ///
+    /// A netting account can add the order to an older position: look at [`Fill::existed_before`] and [`Fill::filled`].
     pub fn order_and_wait(
         &self,
         symbol: &str,
@@ -443,7 +502,8 @@ impl TradeLockerService {
         let here = self.here();
         let request = prepare(side, OrderType::Market, quantity.into(), options);
         let symbol = symbol.to_string();
-        async move {
+        // On the heap, so that the future of the caller stays small.
+        Box::pin(async move {
             let request = request?;
             let id = request.client_request_id.clone();
             let found = here.find_symbol(&symbol).await;
@@ -451,17 +511,46 @@ impl TradeLockerService {
                 .as_ref()
                 .map_or_else(|_| String::new(), |i| i.id.clone());
             let before = here.positions(None).await.map_err(|e| e.about(&id))?;
-            let command = here.send(request, found).await?;
-            let command = here.wait_for_result(&command).await?;
-            let position = here
-                .find_position(&command, &before, &symbol_id, side)
-                .await
-                .map_err(|e| e.about(&id))?;
-            Ok(Fill { command, position })
-        }
+            let sent = here.send(request, found).await?;
+            let mut waiting = Waiting {
+                account: &here.account,
+                lost: TradeOutcomeUnknown::new(
+                    sent.operation.as_str(),
+                    id,
+                    sent.connection_id.as_str(),
+                ),
+                done: false,
+            };
+            let result = here.find_fill(sent, &before, &symbol_id, side).await;
+            waiting.done = true;
+            // The order was sent, so every error leaves its result open.
+            result.map_err(|error| match error {
+                Error::TradeOutcomeUnknown(lost) => lost.into(),
+                error => {
+                    let mut lost = waiting.lost.clone();
+                    lost.status_code = error.status_code().unwrap_or(Code::Unknown);
+                    lost.cause = Some(Arc::new(error));
+                    lost.into()
+                }
+            })
+        })
     }
 
-    /// The position of a market order: by its id, else the only new one of this symbol and side.
+    async fn find_fill(
+        &self,
+        sent: SentCommand,
+        before: &[Position],
+        symbol_id: &str,
+        side: Side,
+    ) -> Result<Fill> {
+        let command = self.wait_for_result(&sent).await?;
+        let found = self
+            .find_position(&command, before, symbol_id, side)
+            .await?;
+        Fill::new(command, found, before, side)
+    }
+
+    /// The position of a market order: by its id, else the only one of this symbol that is new or has changed.
     async fn find_position(
         &self,
         command: &Command,
@@ -475,10 +564,9 @@ impl TradeLockerService {
         ) {
             return Ok(None);
         }
-        let is_new = |p: &Position| {
-            p.symbol_id == symbol_id
-                && p.side == side.as_str()
-                && !before.iter().any(|b| b.id == p.id)
+        let is_changed = |p: &Position| match before.iter().find(|b| b.id == p.id) {
+            Some(b) => p.symbol_id == symbol_id && (b.quantity != p.quantity || b.side != p.side),
+            None => p.symbol_id == symbol_id && p.side == side.as_str(),
         };
         // The list can be a moment behind the command.
         let end = Instant::now() + Duration::from_secs(5);
@@ -491,9 +579,9 @@ impl TradeLockerService {
                     }
                 }
                 Ok(now) => {
-                    let mut new: Vec<Position> = now.into_iter().filter(is_new).collect();
-                    if new.len() == 1 {
-                        return Ok(new.pop());
+                    let mut changed: Vec<Position> = now.into_iter().filter(is_changed).collect();
+                    if changed.len() == 1 {
+                        return Ok(changed.pop());
                     }
                 }
                 Err(e) if e.is_passing() => {}
@@ -513,20 +601,21 @@ impl TradeLockerService {
     /// When the time is over it returns the last answer, whatever its state: then nobody knows yet.
     pub fn wait_for_result(
         &self,
-        command: &Command,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
-        self.wait_for_result_with(command, WAIT_FOR_RESULT)
+        trade: impl Into<Unresolved>,
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
+        self.wait_for_result_with(trade, WAIT_FOR_RESULT)
     }
 
     /// [`wait_for_result`](Self::wait_for_result) with a time limit of your own.
     pub fn wait_for_result_with(
         &self,
-        command: &Command,
+        trade: impl Into<Unresolved>,
         timeout: Duration,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
-        let waiting = self.waiting(command.into(), timeout);
-        let last = command.clone();
-        async move { Ok(waiting.await?.unwrap_or(last)) }
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
+        let trade = trade.into();
+        let lost = trade.lost.clone();
+        let waiting = self.waiting(trade, timeout);
+        async move { waiting.await?.ok_or_else(|| lost.into()) }
     }
 
     /// Asks what became of a trade whose answer was lost, or of a command without a final state, for at most 45 seconds.
@@ -534,12 +623,15 @@ impl TradeLockerService {
     ///
     /// It asks the connection the trade was sent on, also after another `connect`. `None` means that this connection has no record of
     /// the trade. That alone does not prove that nothing happened: check the positions too. A state that is not final
-    /// (see [`wait_for_result`](Self::wait_for_result)) is neither success nor failure. When the service cannot be reached in time, it
-    /// returns the original [`TradeOutcomeUnknown`].
+    /// (see [`wait_for_result`](Self::wait_for_result)) is neither success nor failure. When the service cannot be reached in time, or the
+    /// account is closed, it returns the original [`TradeOutcomeUnknown`].
+    ///
+    /// A plain [`Command`] does not know its connection. When its request id was used on several connections, you get the error
+    /// `AMBIGUOUS_REQUEST_ID`: say which one with [`Unresolved::at_connection`].
     pub fn resolve_outcome(
         &self,
         trade: impl Into<Unresolved>,
-    ) -> impl Future<Output = Result<Option<Command>>> + Send + 'static {
+    ) -> impl Future<Output = Result<Option<SentCommand>>> + Send + 'static {
         self.waiting(trade.into(), WAIT_FOR_RESULT)
     }
 
@@ -548,7 +640,7 @@ impl TradeLockerService {
         &self,
         trade: impl Into<Unresolved>,
         timeout: Duration,
-    ) -> impl Future<Output = Result<Option<Command>>> + Send + 'static {
+    ) -> impl Future<Output = Result<Option<SentCommand>>> + Send + 'static {
         self.waiting(trade.into(), timeout)
     }
 
@@ -556,60 +648,109 @@ impl TradeLockerService {
         &self,
         trade: Unresolved,
         timeout: Duration,
-    ) -> impl Future<Output = Result<Option<Command>>> + Send + 'static {
-        let Unresolved {
-            mut lost,
-            has_connection,
-            mut last,
-        } = trade;
-        let (operation, id) = (lost.operation.clone(), lost.client_request_id.clone());
-        let sent = self.account.sent_trade(&operation, &id);
-        if !has_connection {
-            // A command does not say where it was sent. This object remembers it.
-            let remembered = sent.as_ref().map(|s| s.connection_id.clone());
-            lost.connection_id = remembered.unwrap_or_else(|| self.account.id());
-        }
-        let account = self.account.at_connection(lost.connection_id.as_str());
-        let resting = sent.is_some_and(|s| s.resting);
-        async move {
-            let start = Instant::now();
-            let mut pause = Duration::from_millis(250);
-            let mut missing_since = None;
-            loop {
-                if let Some(command) = &last {
-                    if is_final(command) || (resting && is_waiting_at_the_broker(command)) {
-                        return Ok(last);
-                    }
-                }
-                let left = timeout.saturating_sub(start.elapsed());
-                let ask = account.get_command(operation.as_str(), id.as_str());
-                match tokio::time::timeout(left, ask).await {
-                    Ok(Ok(command)) => {
-                        missing_since = None;
-                        last = Some(command);
-                    }
-                    Ok(Err(e)) if is_missing(&e) => {
-                        let since = *missing_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= NO_RECORD_AFTER.min(timeout) {
-                            return Ok(last);
-                        }
-                    }
-                    Ok(Err(e)) if e.is_passing() => {}
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => {}
-                }
-                if start.elapsed() + pause >= timeout {
-                    let finished = last.as_ref().is_some_and(is_final);
-                    let known = last.is_some() || missing_since.is_some();
-                    return if finished || known {
-                        Ok(last)
-                    } else {
-                        Err(lost.into())
-                    };
-                }
-                tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(Duration::from_secs(1));
+    ) -> impl Future<Output = Result<Option<SentCommand>>> + Send + 'static {
+        let Unresolved { mut lost, last } = trade;
+        let (operation, id) = (lost.operation.as_str(), lost.client_request_id.as_str());
+        let place = match self.account.where_sent(operation, id, &lost.connection_id) {
+            Where::At(account, resting) => Some((*account, resting)),
+            Where::Unknown if lost.connection_id.is_empty() => Some((self.account.here(), false)),
+            Where::Unknown => {
+                let account = self.account.at_connection(lost.connection_id.as_str());
+                Some((account, false))
             }
+            Where::Ambiguous => None,
+        };
+        if let (Some((account, _)), "") = (&place, lost.connection_id.as_str()) {
+            lost.connection_id = account.id();
+        }
+        async move {
+            let Some((account, resting)) = place else {
+                let text = "AMBIGUOUS_REQUEST_ID: this request id was used on several connections; say which one";
+                let code = Code::FailedPrecondition;
+                let error = Error::from(ApiException::new("AMBIGUOUS_REQUEST_ID", text, code));
+                return Err(error.about(&lost.client_request_id));
+            };
+            let connection_id = lost.connection_id.clone();
+            let asked = ask(account, lost, resting, last, timeout.min(LONGEST_WAIT)).await?;
+            Ok(asked.map(|command| SentCommand {
+                connection_id,
+                command,
+            }))
+        }
+    }
+}
+
+/// Asks until there is a final state or the time is over.
+async fn ask(
+    account: TradeLockerAccount,
+    lost: TradeOutcomeUnknown,
+    resting: bool,
+    mut last: Option<Command>,
+    timeout: Duration,
+) -> Result<Option<Command>> {
+    let (operation, id) = (lost.operation.as_str(), lost.client_request_id.as_str());
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Err(Error::NoRuntime);
+    }
+    let start = Instant::now();
+    let mut pause = Duration::from_millis(250);
+    let mut missing_since = None;
+    loop {
+        if let Some(command) = &last {
+            if is_final(command) || (resting && is_waiting_at_the_broker(command)) {
+                return Ok(last);
+            }
+        }
+        let left = timeout.saturating_sub(start.elapsed());
+        let ask = account.get_command(operation, id);
+        match tokio::time::timeout(left, ask).await {
+            Ok(Ok(command)) => {
+                missing_since = None;
+                last = Some(command);
+            }
+            Ok(Err(e)) if is_missing(&e) => {
+                let since = *missing_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= NO_RECORD_AFTER.min(timeout) {
+                    return Ok(last);
+                }
+            }
+            Ok(Err(e)) if e.is_passing() => {}
+            // A closed account cannot ask. The trade is as unknown as before.
+            Ok(Err(Error::Closed)) => {
+                let mut lost = lost;
+                lost.cause = Some(Arc::new(Error::Closed));
+                return Err(lost.into());
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {}
+        }
+        if start.elapsed() + pause >= timeout {
+            let finished = last.as_ref().is_some_and(is_final);
+            let known = last.is_some() || missing_since.is_some();
+            return if finished || known {
+                Ok(last)
+            } else {
+                Err(lost.into())
+            };
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(1));
+    }
+}
+
+/// Remembers a sent order when nobody waits for its result any more.
+struct Waiting<'a> {
+    account: &'a TradeLockerAccount,
+    lost: TradeOutcomeUnknown,
+    done: bool,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let mut lost = self.lost.clone();
+            lost.status_code = Code::Cancelled;
+            self.account.remember_dropped(lost);
         }
     }
 }

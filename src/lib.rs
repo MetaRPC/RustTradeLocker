@@ -20,10 +20,11 @@ pub mod proto;
 pub mod tradelocker;
 
 pub use helpers::error::{ApiException, Error, Result, TradeOutcomeUnknown};
-pub use helpers::stream::{EventStream, Reconnect};
+pub use helpers::stream::{EventStream, Reconnect, StreamStopper};
 pub use helpers::values::{dec, to_decimal};
 pub use tradelocker::account::{
-    new_request_id, SentTrade, TradeLockerAccount, TradeLockerAccountBuilder,
+    new_request_id, DisconnectGuard, FailedDisconnect, SentCommand, SentTrade, TradeLockerAccount,
+    TradeLockerAccountBuilder,
 };
 pub use tradelocker::service::{
     BidAsk, Fill, OrderOptions, OrderType, Side, TradeLockerService, Unresolved, WAIT_FOR_RESULT,

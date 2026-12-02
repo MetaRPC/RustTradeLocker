@@ -1,18 +1,23 @@
 //! Low layer: one method per call of the MetaRPC TradeLocker API.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::hash::{BuildHasher, RandomState};
+use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
+use tokio::runtime::Handle;
+use tokio::sync::watch;
 use tonic::metadata::AsciiMetadataValue;
 use tonic::{Code, Request, Response, Status, Streaming};
 
 use crate::helpers::channel::Checked;
 use crate::helpers::error::{
-    is_refusal, is_worth_resubscribing, normalise, ApiException, Error, Result, TradeOutcomeUnknown,
+    is_refusal, is_worth_resubscribing, masked, normalise, ApiException, Error, Result,
+    TradeOutcomeUnknown,
 };
 use crate::helpers::stream::{EventStream, Watcher, FIRST_WAIT, LONGEST_WAIT};
 use crate::helpers::values;
@@ -28,7 +33,12 @@ use crate::proto::*;
 
 const READ_TRIES: u32 = 3;
 const MAX_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
-const SENT_TRADES_KEPT: usize = 10_000;
+const SENT_TRADES_KEPT: usize = 2_000;
+const LONGEST_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a disconnect may take.
+const DISCONNECT_LIMIT: Duration = Duration::from_secs(10);
+/// How many waiting events a slow reader may skip at once.
+const MOST_SKIPPED: usize = 100_000;
 
 /// One gRPC call as a closure over a channel and a request.
 macro_rules! rpc {
@@ -62,11 +72,32 @@ macro_rules! rpc {
 /// A future can be dropped at any time in Rust (`tokio::time::timeout`, `select!`, an aborted task), and then it cannot return an
 /// error. So a trade whose future is dropped while it is on its way is kept in [`take_dropped_trades`](Self::take_dropped_trades)
 /// with its request id. You can also choose the request id yourself before you send: see [`new_request_id`].
+///
+/// # Runtimes
+///
+/// Every call needs a tokio runtime with its timer and network on (`#[tokio::main]` has them). Without a runtime a call returns
+/// [`Error::NoRuntime`] and sends nothing. You may use one account from several runtimes, for example from several `block_on` calls: each
+/// runtime gets its own network channel.
 #[derive(Clone)]
 pub struct TradeLockerAccount {
     inner: Arc<Inner>,
     /// Set on a copy that always uses one connection.
-    fixed: Option<Arc<str>>,
+    fixed: Option<Arc<Fixed>>,
+}
+
+/// One connection, as it was when a call was made.
+struct Fixed {
+    id: String,
+    /// The broker account behind the id, when this object connected it.
+    account_id: Option<String>,
+}
+
+/// What this object knows about a connection id. The same id can be used for another account after a disconnect.
+#[derive(Default, Clone)]
+struct Bound {
+    account_id: String,
+    /// Grows with every connect and disconnect of this id.
+    generation: u64,
 }
 
 struct Inner {
@@ -80,7 +111,9 @@ struct Inner {
     stream_silence: Duration,
     state: Mutex<State>,
     link: Mutex<Link>,
-    closed: tokio::sync::watch::Sender<bool>,
+    closed: watch::Sender<bool>,
+    /// Changes when a connection id gets another broker account.
+    reused: watch::Sender<u64>,
 }
 
 /// The network channel. A new one gets a new number.
@@ -88,6 +121,8 @@ struct Inner {
 struct Link {
     channel: Option<Checked>,
     number: u64,
+    /// The runtime the channel belongs to.
+    runtime: Option<tokio::runtime::Id>,
 }
 
 #[derive(Default)]
@@ -96,14 +131,71 @@ struct State {
     grant_id: String,
     accounts: Vec<ProviderAccount>,
     connection_ids: Vec<String>,
-    /// The account and the connection id of a Connect whose answer was lost.
-    unanswered: Option<(String, String)>,
+    /// Broker account id and connection id of every Connect without an answer so far.
+    unanswered: HashMap<String, String>,
+    bound: HashMap<String, Bound>,
     dropped: Vec<TradeOutcomeUnknown>,
     sent: VecDeque<SentTrade>,
 }
 
+/// The answer to a trading call. It knows the connection it was sent on.
+///
+/// You can use it like a [`Command`].
+#[derive(Clone, PartialEq)]
+#[non_exhaustive]
+pub struct SentCommand {
+    /// The connection the trade was sent on. Only this connection knows it. Keep it private.
+    pub connection_id: String,
+    /// The answer.
+    pub command: Command,
+}
+
+impl Deref for SentCommand {
+    type Target = Command;
+
+    fn deref(&self) -> &Command {
+        &self.command
+    }
+}
+
+impl From<SentCommand> for Command {
+    fn from(sent: SentCommand) -> Self {
+        sent.command
+    }
+}
+
+impl fmt::Debug for SentCommand {
+    /// The connection id is shortened.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SentCommand")
+            .field("connection_id", &masked(&self.connection_id))
+            .field("command", &self.command)
+            .finish()
+    }
+}
+
+/// A connection that could not be closed. It is probably still billed.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct FailedDisconnect {
+    /// The connection. Keep it private.
+    pub connection_id: String,
+    /// Why.
+    pub error: Error,
+}
+
+impl fmt::Debug for FailedDisconnect {
+    /// The connection id is shortened.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FailedDisconnect")
+            .field("connection_id", &masked(&self.connection_id))
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
 /// A trade this object sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub struct SentTrade {
     /// The trading call, for example `OrderSend`.
@@ -114,6 +206,31 @@ pub struct SentTrade {
     pub connection_id: String,
     /// True for a limit or stop order: it can wait at the broker for long.
     pub resting: bool,
+    /// The first answer, when there was one.
+    pub answer: Option<Box<Command>>,
+    account_id: Option<String>,
+}
+
+impl fmt::Debug for SentTrade {
+    /// The connection id is shortened.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SentTrade")
+            .field("operation", &self.operation)
+            .field("client_request_id", &self.client_request_id)
+            .field("connection_id", &masked(&self.connection_id))
+            .field("answer", &self.answer)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where to ask about a trade.
+pub(crate) enum Where {
+    /// This object never sent it.
+    Unknown,
+    /// Asking this copy of the account is right. The flag says that the order can wait at the broker.
+    At(Box<TradeLockerAccount>, bool),
+    /// The request id was used more than once.
+    Ambiguous,
 }
 
 /// Settings of a [`TradeLockerAccount`].
@@ -146,13 +263,13 @@ impl TradeLockerAccountBuilder {
         self
     }
 
-    /// Time limit of one ordinary call, with its retries. 30 seconds when not set.
+    /// Time limit of one ordinary call, with its retries. 30 seconds when not set. At most a day.
     pub fn call_timeout(mut self, call_timeout: Duration) -> Self {
         self.call_timeout = Some(call_timeout);
         self
     }
 
-    /// A stream without an event for this long subscribes again. 45 seconds when not set.
+    /// A stream without an event for this long subscribes again. 45 seconds when not set. At most a day.
     pub fn stream_silence(mut self, stream_silence: Duration) -> Self {
         self.stream_silence = Some(stream_silence);
         self
@@ -182,8 +299,12 @@ impl TradeLockerAccountBuilder {
         }
         let call_timeout = self.call_timeout.unwrap_or(Duration::from_secs(30));
         let stream_silence = self.stream_silence.unwrap_or(Duration::from_secs(45));
-        if call_timeout.is_zero() || stream_silence.is_zero() {
-            return Err(invalid("A time limit must be above zero."));
+        for limit in [call_timeout, stream_silence] {
+            if limit < Duration::from_millis(1) || limit > LONGEST_LIMIT {
+                return Err(invalid(
+                    "A time limit must be between a millisecond and a day.",
+                ));
+            }
         }
         let state = State {
             id: given_id.clone().unwrap_or_default(),
@@ -201,7 +322,8 @@ impl TradeLockerAccountBuilder {
                 stream_silence,
                 state: Mutex::new(state),
                 link: Mutex::default(),
-                closed: tokio::sync::watch::Sender::new(false),
+                closed: watch::Sender::new(false),
+                reused: watch::Sender::new(0),
             }),
             fixed: None,
         })
@@ -247,7 +369,7 @@ impl TradeLockerAccount {
     /// Keep it private.
     pub fn id(&self) -> String {
         match &self.fixed {
-            Some(id) => id.to_string(),
+            Some(fixed) => fixed.id.clone(),
             None => self.state().id.clone(),
         }
     }
@@ -260,16 +382,46 @@ impl TradeLockerAccount {
     }
 
     /// A copy that always uses this connection, also after another [`connect`](Self::connect).
+    ///
+    /// When the same connection id is later used for another broker account, its calls return the error `CONNECTION_REUSED`.
     pub fn at_connection(&self, connection_id: impl Into<String>) -> Self {
+        let id = connection_id.into();
+        let account_id = self.state().bound.get(&id).map(|b| b.account_id.clone());
         TradeLockerAccount {
             inner: self.inner.clone(),
-            fixed: Some(connection_id.into().into()),
+            fixed: Some(Arc::new(Fixed { id, account_id })),
         }
     }
 
     /// A copy that stays on the connection in use now.
     pub(crate) fn here(&self) -> Self {
-        self.at_connection(self.id())
+        match self.fixed {
+            Some(_) => self.clone(),
+            None => self.at_connection(self.id()),
+        }
+    }
+
+    /// Changes with every connect and disconnect of this id. What was read before is not valid any more.
+    pub(crate) fn generation(&self, id: &str) -> u64 {
+        self.state().bound.get(id).map_or(0, |b| b.generation)
+    }
+
+    /// Refuses to go on when the connection id now belongs to another broker account.
+    pub(crate) fn still_the_same(&self) -> Result<()> {
+        let Some(fixed) = &self.fixed else {
+            return Ok(());
+        };
+        let now = self
+            .state()
+            .bound
+            .get(&fixed.id)
+            .map(|b| b.account_id.clone());
+        if now == fixed.account_id {
+            return Ok(());
+        }
+        let text = "CONNECTION_REUSED: this was started before the connection id was used for another account; nothing was sent";
+        let error = ApiException::new("CONNECTION_REUSED", text, Code::FailedPrecondition);
+        Err(Error::from(error).at(&fixed.id))
     }
 
     /// The grant of the last sign-in, or an empty text. Keep it private. You can store it and use
@@ -295,24 +447,53 @@ impl TradeLockerAccount {
         self.link().channel = None;
     }
 
-    /// The trades whose futures were dropped while they were on their way. Nobody knows yet whether they were executed.
+    /// The trades whose futures were dropped while they were on their way, or while `order_and_wait` waited for their result. Nobody
+    /// knows yet what became of them.
     ///
     /// Ask [`TradeLockerService::resolve_outcome`](crate::TradeLockerService::resolve_outcome) for each of them. They are kept until you take them.
     pub fn take_dropped_trades(&self) -> Vec<TradeOutcomeUnknown> {
         std::mem::take(&mut self.state().dropped)
     }
 
-    /// The trades this object sent, oldest first (the last 10000). No request id is ever lost, whatever happened to its answer.
+    /// The trades this object sent, oldest first (the last 2000), with their first answers. So no request id is ever lost, whatever
+    /// happened to its answer, for example when `close_all` was dropped half way.
     pub fn sent_trades(&self) -> Vec<SentTrade> {
         self.state().sent.iter().cloned().collect()
     }
 
-    pub(crate) fn sent_trade(&self, operation: &str, client_request_id: &str) -> Option<SentTrade> {
-        let state = self.state();
-        let mut newest_first = state.sent.iter().rev();
-        newest_first
-            .find(|t| t.operation == operation && t.client_request_id == client_request_id)
-            .cloned()
+    /// Where to ask about a trade. An empty connection id means that the caller did not say.
+    pub(crate) fn where_sent(&self, operation: &str, id: &str, connection_id: &str) -> Where {
+        let found: Vec<SentTrade> = {
+            let state = self.state();
+            let fits = |t: &&SentTrade| {
+                t.operation == operation
+                    && t.client_request_id == id
+                    && (connection_id.is_empty() || t.connection_id == connection_id)
+            };
+            state.sent.iter().filter(fits).cloned().collect()
+        };
+        let Some(last) = found.last() else {
+            return Where::Unknown;
+        };
+        let same = |t: &SentTrade| {
+            t.connection_id == last.connection_id && t.account_id == last.account_id
+        };
+        if !found.iter().all(same) {
+            return Where::Ambiguous;
+        }
+        let account = TradeLockerAccount {
+            inner: self.inner.clone(),
+            fixed: Some(Arc::new(Fixed {
+                id: last.connection_id.clone(),
+                account_id: last.account_id.clone(),
+            })),
+        };
+        Where::At(Box::new(account), last.resting)
+    }
+
+    /// Remembers a trade whose result nobody waits for any more.
+    pub(crate) fn remember_dropped(&self, lost: TradeOutcomeUnknown) {
+        self.state().dropped.push(lost);
     }
 
     // ---------------------------------------------------------------- sign-in
@@ -351,7 +532,8 @@ impl TradeLockerAccount {
     ///
     /// Connecting again does not close the earlier connection: it stays in [`connection_ids`](Self::connection_ids). The SDK chooses a new
     /// GUID for each connection. When the answer of Connect is lost, calling this again for the same account uses the same GUID, so
-    /// no second connection is opened. The trial chooses its own ids.
+    /// no second connection is opened. The trial chooses its own ids. An error of this call carries the id it tried
+    /// ([`Error::connection_id`]).
     pub fn connect(
         &self,
         account_id: impl Into<String>,
@@ -372,36 +554,44 @@ impl TradeLockerAccount {
         };
         async move {
             need("account id", &request.account_id)?;
+            account.channel()?;
             let deadline = account.deadline();
-            let (id, is_new) = account.choose_connection_id(&request.account_id);
+            let (id, created) = account.choose_connection_id(&request.account_id);
             let call = rpc!(ConnectionClient.connect);
-            let grant_id = request.grant_id.clone();
+            let (grant_id, account_id) = (request.grant_id.clone(), request.account_id.clone());
             let sent = account.request(request, Some(&id))?;
             let answer = account.attempt(sent, deadline, &call).await;
             let mut state = account.state();
             let data = match answer {
                 Ok(reply) => reply.data.filter(|d| !d.id.is_empty()),
                 Err(failed) => {
-                    if failed.is_refusal() {
-                        state.unanswered = None;
-                        if is_new {
-                            state.forget_connection(&id);
-                        }
+                    // A refusal is about this call. An id from before it can still be open.
+                    if failed.is_refusal() && created {
+                        state.forget_connection(&id);
                     }
-                    return Err(failed.into_error());
+                    return Err(failed.into_error().at(&id));
                 }
             };
             let Some(data) = data else {
                 let none = "the answer names no connection";
-                return Err(ApiException::new("INTERNAL", none, Code::Internal).into());
+                let error = ApiException::new("INTERNAL", none, Code::Internal);
+                return Err(Error::from(error).at(&id));
             };
-            state.unanswered = None;
-            if data.id != id && is_new {
+            state.unanswered.retain(|_, unanswered| *unanswered != id);
+            if data.id != id && created {
                 state.forget_connection(&id); // the trial chooses its own
             }
             state.remember_connection(&data.id);
+            let bound = state.bound.entry(data.id.clone()).or_default();
+            let reused = bound.account_id != account_id;
+            bound.account_id = account_id;
+            bound.generation += 1;
             state.grant_id = grant_id;
             state.id = data.id.clone();
+            drop(state);
+            if reused {
+                account.inner.reused.send_modify(|n| *n += 1);
+            }
             Ok(data)
         }
     }
@@ -421,45 +611,89 @@ impl TradeLockerAccount {
         let request = ReconnectRequest {
             force_reconnection: force.then_some(true),
         };
-        let id = self.id();
-        self.once(request, Some(id), rpc!(ConnectionClient.reconnect))
+        let here = self.here();
+        let id = here.id();
+        let answer = self.once(request, Some(id), rpc!(ConnectionClient.reconnect));
+        async move {
+            here.still_the_same()?;
+            answer.await
+        }
     }
 
     /// Closes the connection in use and ends its billing. Open positions and orders stay at the broker. Not retried.
+    ///
+    /// It takes 10 seconds at most. Once it has started it goes on in the background, also when you drop the future. When your whole task
+    /// can be aborted, use a [`disconnect_guard`](Self::disconnect_guard).
     pub fn disconnect(&self) -> impl Future<Output = Result<()>> + Send + 'static {
         self.disconnect_from(self.id())
     }
 
-    /// Closes one connection, for example one of [`connection_ids`](Self::connection_ids). Not retried.
+    /// Closes one connection, for example one of [`connection_ids`](Self::connection_ids). Like [`disconnect`](Self::disconnect).
     pub fn disconnect_from(
         &self,
         connection_id: impl Into<String>,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
         let account = self.clone();
         let id = connection_id.into();
-        let call = rpc!(ConnectionClient.disconnect);
-        let answer = self.once(Empty {}, Some(id.clone()), call);
         async move {
-            let answer = answer.await;
-            let gone = matches!(&answer, Err(e) if e.code() == "TERMINAL_INSTANCE_NOT_FOUND");
-            if answer.is_ok() || gone {
-                account.state().forget_connection(&id);
+            account.channel()?;
+            // In a task of its own, so that dropping this future does not take it back.
+            let task = tokio::spawn(async move { account.disconnect_now(id).await });
+            match task.await {
+                Ok(result) => result,
+                Err(e) => {
+                    let text = format!("the disconnect did not finish: {e}");
+                    Err(ApiException::new("CANCELLED", text, Code::Cancelled).into())
+                }
             }
-            answer.map(|_| ())
         }
     }
 
-    /// Closes every connection of [`connection_ids`](Self::connection_ids). It tries all of them and returns the first error.
-    pub async fn disconnect_all(&self) -> Result<()> {
-        let mut result = Ok(());
-        for id in self.connection_ids() {
-            match self.disconnect_from(id).await {
-                // A connection that is not there is what we want.
-                Err(e) if e.code() != "TERMINAL_INSTANCE_NOT_FOUND" => result = result.and(Err(e)),
+    async fn disconnect_now(&self, id: String) -> Result<()> {
+        let deadline = Instant::now() + self.inner.call_timeout.min(DISCONNECT_LIMIT);
+        let request = self.request(Empty {}, Some(&id))?;
+        let call = rpc!(ConnectionClient.disconnect);
+        let answer = self.attempt(request, deadline, &call).await;
+        let answer = answer.map_err(|failed| failed.into_error().at(&id));
+        let gone = matches!(&answer, Err(e) if e.code() == "TERMINAL_INSTANCE_NOT_FOUND");
+        if answer.is_ok() || gone {
+            let mut state = self.state();
+            state.forget_connection(&id);
+            if let Some(bound) = state.bound.get_mut(&id) {
+                bound.generation += 1;
+            }
+        }
+        answer.map(|_| ())
+    }
+
+    /// Closes every connection of [`connection_ids`](Self::connection_ids), and returns the ones that could not be closed.
+    ///
+    /// It tries all of them. A connection that is already gone counts as closed. An empty list means that nothing is billed any more.
+    #[must_use = "a connection that could not be closed stays billed"]
+    pub async fn disconnect_all(&self) -> Vec<FailedDisconnect> {
+        let mut failed = Vec::new();
+        for connection_id in self.connection_ids() {
+            match self.disconnect_from(connection_id.as_str()).await {
+                Err(error) if error.code() != "TERMINAL_INSTANCE_NOT_FOUND" => {
+                    failed.push(FailedDisconnect {
+                        connection_id,
+                        error,
+                    });
+                }
                 _ => {}
             }
         }
-        result
+        failed
+    }
+
+    /// Closes every connection when it is dropped: also when your task is aborted, when it panics, or when its runtime shuts down.
+    ///
+    /// Call [`finish`](DisconnectGuard::finish) at the normal end. Only when that did not happen, dropping it disconnects, and that blocks
+    /// the thread for 10 seconds at most. It cannot help when the process is killed or ends with `std::process::exit`.
+    pub fn disconnect_guard(&self) -> DisconnectGuard {
+        DisconnectGuard {
+            account: Some(self.clone()),
+        }
     }
 
     // ---------------------------------------------------------------- reads
@@ -573,7 +807,7 @@ impl TradeLockerAccount {
     pub fn order_send(
         &self,
         mut request: PlaceOrderRequest,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let id = check_order(&request).and_then(|()| request_id(&mut request.client_request_id));
         let resting = request.r#type != "market";
         let call = rpc!(TradingHelperClient.order_send);
@@ -584,7 +818,7 @@ impl TradeLockerAccount {
     pub fn order_cancel(
         &self,
         mut request: CancelOrderRequest,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let id = need("order id", &request.order_id)
             .and_then(|()| request_id(&mut request.client_request_id));
         let call = rpc!(TradingHelperClient.order_cancel);
@@ -595,7 +829,7 @@ impl TradeLockerAccount {
     pub fn order_modify(
         &self,
         mut request: ModifyOrderRequest,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let id = need("order id", &request.order_id)
             .and_then(|()| values::above_zero("quantity", request.quantity.as_ref()))
             .and_then(|()| values::above_zero("price", request.price.as_ref()))
@@ -611,7 +845,7 @@ impl TradeLockerAccount {
     pub fn position_close(
         &self,
         mut request: ClosePositionRequest,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let id = need("position id", &request.position_id)
             .and_then(|()| given("quantity", &request.quantity))
             .and_then(|()| values::above_zero("quantity", request.quantity.as_ref()))
@@ -624,7 +858,7 @@ impl TradeLockerAccount {
     pub fn position_modify(
         &self,
         mut request: ModifyPositionRequest,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static {
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static {
         let id = need("position id", &request.position_id)
             .and_then(|()| values::above_zero("stop loss", changed(&request.stop_loss)))
             .and_then(|()| values::above_zero("take profit", changed(&request.take_profit)))
@@ -635,7 +869,8 @@ impl TradeLockerAccount {
 
     // ---------------------------------------------------------------- streams
 
-    /// Live quotes of 1 to 20 symbol ids. Nothing is sent before the first event is asked for.
+    /// Live quotes of 1 to 20 symbol ids. Nothing is sent before the first event is asked for. A slow loop gets the newest price of each
+    /// symbol.
     ///
     /// With no symbol, more than 20 or an empty one the stream only returns [`Error::InvalidArgument`].
     pub fn on_quotes<S: Into<String>>(
@@ -688,32 +923,32 @@ impl TradeLockerAccount {
         state.accounts = accounts;
     }
 
-    /// The connection id to send with Connect, and whether it is a new one. It counts as open from now on.
+    /// The connection id to send with Connect, and whether this call made it. It counts as open from now on.
     fn choose_connection_id(&self, account_id: &str) -> (String, bool) {
         let mut state = self.state();
         if let Some(id) = &self.inner.given_id {
             return (id.clone(), state.remember_connection(id));
         }
-        if let Some((account, id)) = &state.unanswered {
-            if account == account_id {
-                return (id.clone(), true);
-            }
+        if let Some(id) = state.unanswered.get(account_id) {
+            return (id.clone(), false);
         }
         let id = guid();
-        state.unanswered = Some((account_id.to_string(), id.clone()));
+        state.unanswered.insert(account_id.to_string(), id.clone());
         state.remember_connection(&id);
         (id, true)
     }
 
     fn channel(&self) -> Result<(Checked, u64)> {
+        let runtime = Handle::try_current().map_err(|_| Error::NoRuntime)?.id();
         let mut link = self.link();
         if *self.inner.closed.borrow() {
             return Err(Error::Closed);
         }
-        if link.channel.is_none() {
-            // Made here, not in build(), so that it belongs to the runtime that uses it.
+        if link.channel.is_none() || link.runtime != Some(runtime) {
+            // A channel works only in the runtime it was made in, and that runtime can be gone.
             link.channel = Some(Checked::new(self.inner.secure, &self.inner.target)?);
             link.number += 1;
+            link.runtime = Some(runtime);
         }
         match &link.channel {
             Some(channel) => Ok((channel.clone(), link.number)),
@@ -735,7 +970,9 @@ impl TradeLockerAccount {
         metadata.insert("apikey", self.inner.api_key_value.clone());
         if let Some(id) = id.filter(|id| !id.is_empty()) {
             let wrong = |_| invalid("The connection id cannot be sent.");
-            metadata.insert("id", id.parse().map_err(wrong)?);
+            let mut id: AsciiMetadataValue = id.parse().map_err(wrong)?;
+            id.set_sensitive(true);
+            metadata.insert("id", id);
         }
         Ok(request)
     }
@@ -801,13 +1038,14 @@ impl TradeLockerAccount {
         F: Fn(Checked, Request<T>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Response<R>, Status>> + Send + 'static,
     {
-        let account = self.clone();
-        let id = self.id();
+        let account = self.here();
+        let id = account.id();
         async move {
             checked?;
             let deadline = account.deadline();
             let mut tries = 1;
             loop {
+                account.still_the_same()?;
                 let request = account.request(message.clone(), Some(&id))?;
                 let failed = match account.attempt(request, deadline, &send).await {
                     Ok(reply) => return Ok(reply),
@@ -832,18 +1070,22 @@ impl TradeLockerAccount {
         resting: bool,
         message: T,
         send: F,
-    ) -> impl Future<Output = Result<Command>> + Send + 'static
+    ) -> impl Future<Output = Result<SentCommand>> + Send + 'static
     where
         T: Send + 'static,
         F: Fn(Checked, Request<T>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Response<Command>, Status>> + Send + 'static,
     {
-        let account = self.clone();
-        let connection_id = self.id();
+        let account = self.here();
+        let connection_id = account.id();
         async move {
             let client_request_id = client_request_id?;
             let request = account.request(message, Some(&connection_id))?;
             account.channel()?;
+            account
+                .still_the_same()
+                .map_err(|e| e.about(&client_request_id))?;
+            let account_id = account.fixed.as_ref().and_then(|f| f.account_id.clone());
             let mut on_its_way = OnItsWay {
                 account: &account,
                 trade: SentTrade {
@@ -851,6 +1093,8 @@ impl TradeLockerAccount {
                     client_request_id,
                     connection_id,
                     resting,
+                    answer: None,
+                    account_id,
                 },
                 answered: false,
             };
@@ -858,12 +1102,21 @@ impl TradeLockerAccount {
             // From here on the request may be on its way. Whatever goes wrong, it is never sent again.
             let answer = account.attempt(request, account.deadline(), &send).await;
             on_its_way.answered = true;
+            let trade = &on_its_way.trade;
             match answer {
-                Ok(command) => Ok(command),
+                Ok(command) => {
+                    account.state().remember_answer(trade, &command);
+                    Ok(SentCommand {
+                        connection_id: trade.connection_id.clone(),
+                        command,
+                    })
+                }
                 Err(Failed::Here(error)) => Err(error),
                 Err(Failed::Call(status)) if is_refusal(&status) => {
                     let error = Error::from(ApiException::from_status(&status));
-                    Err(error.about(&on_its_way.trade.client_request_id))
+                    Err(error
+                        .about(&trade.client_request_id)
+                        .at(&trade.connection_id))
                 }
                 Err(Failed::Call(status)) => {
                     let mut lost = on_its_way.lost(status.code());
@@ -888,6 +1141,9 @@ impl TradeLockerAccount {
     {
         let watcher = Watcher::default();
         let closed = self.inner.closed.subscribe();
+        let stop = watch::Sender::new(false);
+        let stopped = stop.subscribe();
+        let reused = self.inner.reused.subscribe();
         let live = Live {
             name,
             account: self.here(),
@@ -896,24 +1152,38 @@ impl TradeLockerAccount {
             watcher: watcher.clone(),
             refused,
             source: None,
+            waiting: VecDeque::new(),
+            after: None,
             link: None,
             wait: FIRST_WAIT,
             ended: false,
         };
-        let events =
-            futures_util::stream::unfold((live, closed), |(mut live, mut closed)| async move {
-                if live.ended {
-                    return None;
-                }
+        let start = (live, closed, stopped, reused);
+        let events = futures_util::stream::unfold(start, |start| async move {
+            let (mut live, mut closed, mut stopped, mut reused) = start;
+            if live.ended {
+                return None;
+            }
+            let next = loop {
                 let next = tokio::select! {
                     biased;
                     _ = closed.wait_for(|closed| *closed) => Ok(None),
+                    Ok(_) = stopped.wait_for(|stopped| *stopped) => Ok(None),
+                    Ok(()) = reused.changed() => continue_or_end(&live),
                     next = live.next() => next.map(Some),
                 };
-                live.ended = !matches!(next, Ok(Some(_)));
-                next.transpose().map(|event| (event, (live, closed)))
-            });
-        EventStream::new(Box::pin(events.fuse()), watcher)
+                match next {
+                    Ok(None) if !*closed.borrow() && !*stopped.borrow() => {}
+                    // The service can keep a stream alive on an id that has another account now.
+                    Ok(Some(event)) => break live.account.still_the_same().map(|()| Some(event)),
+                    end => break end,
+                }
+            };
+            live.ended = !matches!(next, Ok(Some(_)));
+            let next = next.transpose()?;
+            Some((next, (live, closed, stopped, reused)))
+        });
+        EventStream::new(Box::pin(events.fuse()), watcher, stop)
     }
 }
 
@@ -929,6 +1199,14 @@ impl State {
 
     fn forget_connection(&mut self, id: &str) {
         self.connection_ids.retain(|known| known != id);
+        self.unanswered.retain(|_, unanswered| unanswered != id);
+    }
+
+    fn remember_answer(&mut self, trade: &SentTrade, command: &Command) {
+        let mut newest_first = self.sent.iter_mut().rev();
+        if let Some(sent) = newest_first.find(|t| *t == trade) {
+            sent.answer = Some(Box::new(command.clone()));
+        }
     }
 
     fn remember_trade(&mut self, trade: &SentTrade) {
@@ -937,6 +1215,11 @@ impl State {
         }
         self.sent.push_back(trade.clone());
     }
+}
+
+/// After a connection id got another account: ends a stream of the old one.
+fn continue_or_end<T, F>(live: &Live<T, F>) -> Result<Option<StreamEvent>> {
+    live.account.still_the_same().map(|()| None)
 }
 
 /// Why an attempt gave no answer.
@@ -976,6 +1259,10 @@ struct Live<T, F> {
     watcher: Watcher,
     refused: Option<Error>,
     source: Option<Streaming<StreamEvent>>,
+    /// Events that were read together with an older one.
+    waiting: VecDeque<StreamEvent>,
+    /// How the subscription ended while the waiting events were read.
+    after: Option<Result<Option<StreamEvent>, Status>>,
     /// The channel of the open subscription and its number. It must stay here: without it hyper takes the link for idle and sends no pings.
     link: Option<(Checked, u64)>,
     wait: Duration,
@@ -992,13 +1279,19 @@ where
         if let Some(error) = self.refused.take() {
             return Err(error);
         }
+        // Before the first timer, which would panic without a runtime.
+        Handle::try_current().map_err(|_| Error::NoRuntime)?;
         loop {
+            if let Some(event) = self.waiting.pop_front() {
+                return Ok(event);
+            }
             let silence = self.account.inner.stream_silence;
             let lost = match tokio::time::timeout(silence, self.step()).await {
                 Ok(step) => match step? {
                     Ok(Some(event)) => {
                         self.wait = FIRST_WAIT;
-                        return Ok(event);
+                        self.keep_newest(event);
+                        continue;
                     }
                     // The service ends streams normally when it is updated, and expects the client to subscribe again.
                     Ok(None) => {
@@ -1024,6 +1317,7 @@ where
                 }
             };
             self.source = None;
+            self.after = None;
             self.watcher.lost(self.name, lost);
             tokio::time::sleep(self.wait).await;
             self.wait = (self.wait * 2).min(LONGEST_WAIT);
@@ -1032,7 +1326,11 @@ where
 
     /// Opens the subscription when it is not open, and reads one event.
     async fn step(&mut self) -> Result<Result<Option<StreamEvent>, Status>> {
+        if let Some(end) = self.after.take() {
+            return Ok(end);
+        }
         if self.source.is_none() {
+            self.account.still_the_same()?;
             let id = self.account.id();
             let request = self.account.request(self.message.clone(), Some(&id))?;
             let (channel, number) = self.account.channel()?;
@@ -1045,6 +1343,29 @@ where
         match self.source.as_mut() {
             Some(source) => Ok(source.message().await),
             None => Ok(Ok(None)),
+        }
+    }
+
+    /// Reads everything that has already arrived, and keeps only the newest of each kind.
+    fn keep_newest(&mut self, first: StreamEvent) {
+        let kind = |e: &StreamEvent| e.quote.as_ref().map(|q| q.symbol_id.clone());
+        self.waiting.push_back(first);
+        let Some(source) = self.source.as_mut() else {
+            return;
+        };
+        for _ in 0..MOST_SKIPPED {
+            match source.message().now_or_never() {
+                Some(Ok(Some(event))) => {
+                    let same = kind(&event);
+                    self.waiting.retain(|older| kind(older) != same);
+                    self.waiting.push_back(event);
+                }
+                Some(end) => {
+                    self.after = Some(end);
+                    return;
+                }
+                None => return,
+            }
         }
     }
 }
@@ -1093,6 +1414,51 @@ impl Drop for OnItsWay<'_> {
     }
 }
 
+/// Closes every connection of an account when it is dropped. See [`disconnect_guard`](TradeLockerAccount::disconnect_guard).
+#[derive(Debug)]
+#[must_use = "it disconnects when it is dropped"]
+pub struct DisconnectGuard {
+    account: Option<TradeLockerAccount>,
+}
+
+impl DisconnectGuard {
+    /// The normal end: disconnects now and returns the connections that could not be closed.
+    pub async fn finish(mut self) -> Vec<FailedDisconnect> {
+        let Some(account) = &self.account else {
+            return Vec::new();
+        };
+        let failed = account.disconnect_all().await;
+        self.account = None;
+        failed
+    }
+}
+
+impl Drop for DisconnectGuard {
+    fn drop(&mut self) {
+        let Some(account) = self.account.take() else {
+            return;
+        };
+        if account.connection_ids().is_empty() {
+            return;
+        }
+        // A thread and a runtime of its own: the runtime of this task can be shutting down.
+        let work = move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            if let Ok(runtime) = runtime {
+                runtime.block_on(async {
+                    let all = account.disconnect_all();
+                    let _ = tokio::time::timeout(DISCONNECT_LIMIT, all).await;
+                });
+            }
+        };
+        if let Ok(thread) = std::thread::Builder::new().spawn(work) {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// A new request id. Put it into `client_request_id` when you want to know it before the trade is sent.
 pub fn new_request_id() -> String {
     guid().replace('-', "")
@@ -1101,7 +1467,15 @@ pub fn new_request_id() -> String {
 /// A random (version 4) GUID.
 fn guid() -> String {
     let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).expect("the system gives no random bytes");
+    if getrandom::fill(&mut bytes).is_err() {
+        // Never a panic in the middle of a trade: the hash seeds of the standard library are random too.
+        let now = std::time::SystemTime::now();
+        let (a, b) = (
+            RandomState::new().hash_one(now),
+            RandomState::new().hash_one(now),
+        );
+        bytes = ((u128::from(a) << 64) | u128::from(b)).to_be_bytes();
+    }
     let mut number = u128::from_be_bytes(bytes);
     number = number & !(0xf000 << 64) | 0x4000 << 64;
     number = number & !(0xc000 << 48) | 0x8000 << 48;
@@ -1331,6 +1705,8 @@ mod tests {
                 client_request_id: i.to_string(),
                 connection_id: String::new(),
                 resting: false,
+                answer: None,
+                account_id: None,
             });
         }
         assert_eq!(state.sent.len(), SENT_TRADES_KEPT);

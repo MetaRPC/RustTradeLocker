@@ -78,6 +78,38 @@ println!("{:?} {}", to_decimal(&summary.balance)?, summary.currency);
 account.disconnect().await?;
 ```
 
+## Always disconnect
+
+```rust
+let guard = account.disconnect_guard();
+// ... your work ...
+for failed in guard.finish().await {
+    eprintln!("still open and billed: {} {}", failed.connection_id, failed.error);
+}
+```
+
+| What happens | What you need |
+| :-- | :-- |
+| normal end, or an error | `guard.finish()` or `disconnect_all()` |
+| panic, aborted task, runtime shut down | the guard: dropping it disconnects, and blocks the thread for at most 10 seconds |
+| Ctrl+C, SIGTERM | catch it with `tokio::signal`. Without that the process ends and nothing is closed |
+| `kill -9`, power cut, `std::process::exit` | nothing helps. Disconnect on the next start: store the connection id, or use a fixed GUID |
+
+`disconnect_all()` tries every connection, counts one that is already gone as closed, and returns the ones that failed.
+A disconnect takes 10 seconds at most. Once it has started, dropping its future does not take it back.
+
+## Runtimes
+
+Every call needs a tokio runtime with timer and network, as `#[tokio::main]` makes it. Without one you get `Error::NoRuntime` and nothing is
+sent. In a program without async code use one runtime:
+
+```rust
+let runtime = tokio::runtime::Runtime::new()?;
+let summary = runtime.block_on(account.account_summary())?;
+```
+
+Several runtimes, one after another or at the same time, work too. Do not call `block_on` inside async code: tokio panics.
+
 ## Limits
 
 | Call | Limit |

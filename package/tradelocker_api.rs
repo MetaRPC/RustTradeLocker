@@ -40,6 +40,7 @@ pub struct ProviderAccount {
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct AuthenticationReply {
     #[prost(string, tag = "1")]
     pub grant_id: ::prost::alloc::string::String,
@@ -48,6 +49,7 @@ pub struct AuthenticationReply {
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct ConnectRequest {
     #[prost(string, tag = "1")]
     pub grant_id: ::prost::alloc::string::String,
@@ -57,6 +59,7 @@ pub struct ConnectRequest {
 /// created_ms: when the connection was opened (unix ms). expires_ms: set only for trial connections (omitted = no expiry).
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct ConnectionData {
     #[prost(string, tag = "1")]
     pub id: ::prost::alloc::string::String,
@@ -87,6 +90,7 @@ pub struct ReconnectRequest {
 /// throttled: a forced reconnect came too soon; the other fields then describe the last one and retry_after_ms is the wait. completed_ms: unix ms. actions: token_refreshed, caches_cleared, streams_restarted.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[prost(skip_debug)]
 pub struct ReconnectData {
     #[prost(string, tag = "1")]
     pub id: ::prost::alloc::string::String,

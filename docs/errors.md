@@ -4,10 +4,11 @@ Every call returns `Result<_, Error>`.
 
 | Error | Meaning |
 | :-- | :-- |
-| `Error::Api` | the service refused the call, or could not be reached; holds `code`, `status_code`, `message`, `client_request_id` |
+| `Error::Api` | the service refused the call, or could not be reached; holds `code`, `status_code`, `message`, `client_request_id`, `connection_id` |
 | `Error::TradeOutcomeUnknown` | a trade lost its answer, see [Trading safely](trading_safety.md) |
 | `Error::InvalidArgument` | a wrong argument, refused before anything was sent, or a number in a reply that cannot be read |
-| `Error::Closed` | you closed the account object |
+| `Error::Closed` | you closed the account object; nothing was sent |
+| `Error::NoRuntime` | you called it outside a tokio runtime; nothing was sent |
 
 `error.code()` is a stable reason such as `TERMINAL_INSTANCE_NOT_FOUND`, or the gRPC status name when there is no reason.
 
@@ -24,6 +25,8 @@ Every call returns `Result<_, Error>`.
 | `GRANT_NOT_FOUND` | sign in again |
 | `REAUTHENTICATION_REQUIRED`, `HTTP_401`, `HTTP_403`, `CH_ACCESS_TOKEN_INVALID`, `OA_AUTH_TOKEN_EXPIRED` | the broker sign-in has expired: sign in again |
 | `CONNECTION_ID_IN_USE` | the id belongs to another account or owner: use another GUID |
+| `CONNECTION_REUSED` | the connection id now belongs to another account; nothing was sent |
+| `AMBIGUOUS_REQUEST_ID` | this request id was used on several connections: say which one |
 | `CONNECTION_ID_INVALID` | the id is not a GUID |
 | `SESSION_LIMIT_REACHED`, `GRANT_LIMIT_REACHED` | too many open connections or sign-ins: disconnect what you do not need |
 | `TRIAL_EXPIRED` | the trial of this sign-in is over |

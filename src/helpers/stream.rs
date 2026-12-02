@@ -12,6 +12,7 @@ use futures_core::Stream;
 
 use super::error::{ApiException, Result};
 use crate::proto::StreamEvent;
+use tokio::sync::watch;
 
 pub(crate) const FIRST_WAIT: Duration = Duration::from_millis(500);
 pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(10);
@@ -54,15 +55,40 @@ impl Watcher {
 /// [`reconnects`](EventStream::reconnects) grows and the [`on_reconnect`](EventStream::on_reconnect) callback runs. Any other error is
 /// returned once and ends the stream. It stays on the connection it was made on, also after another `connect`.
 ///
-/// Dropping it ends the subscription. Closing the account ends it too. Both are quiet: there is no error.
+/// When your loop is slower than the stream, older events are left out: you get the newest list from `on_trade` and `on_account`, and the
+/// newest price of each symbol from `on_quotes`. `timestamp_ms` says how old an event is.
+///
+/// Dropping it ends the subscription. Closing the account or a [`stopper`](EventStream::stopper) ends it too. All are quiet: there is
+/// no error.
 pub struct EventStream {
     events: Events,
     watcher: Watcher,
+    stop: watch::Sender<bool>,
+}
+
+/// Ends a stream from another task, thread or signal handler.
+#[derive(Debug, Clone)]
+pub struct StreamStopper(watch::Sender<bool>);
+
+impl StreamStopper {
+    /// Ends the stream quietly: its `next` returns `None`. It can be called from anywhere and more than once.
+    pub fn stop(&self) {
+        self.0.send_replace(true);
+    }
 }
 
 impl EventStream {
-    pub(crate) fn new(events: Events, watcher: Watcher) -> Self {
-        EventStream { events, watcher }
+    pub(crate) fn new(events: Events, watcher: Watcher, stop: watch::Sender<bool>) -> Self {
+        EventStream {
+            events,
+            watcher,
+            stop,
+        }
+    }
+
+    /// A handle that ends this stream from another task, thread or signal handler.
+    pub fn stopper(&self) -> StreamStopper {
+        StreamStopper(self.stop.clone())
     }
 
     /// Calls `callback` each time the stream is about to subscribe again.
