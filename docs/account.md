@@ -1,0 +1,76 @@
+# TradeLockerAccount
+
+The low layer. One method per API call. Messages are in `metarpc_tradelocker::proto`.
+
+| Method | What it does |
+| :-- | :-- |
+| `authenticate_with_password(email, password, server)` | signs in |
+| `authenticate(request)` | the raw sign-in call |
+| `connect(account_id)` | opens one account; billed until you disconnect |
+| `connect_with_grant(account_id, grant_id)` | opens one account of an earlier sign-in |
+| `connect_by_token()` | checks the connection |
+| `reconnect(force)` | repairs the broker link |
+| `disconnect()` | closes the connection in use |
+| `disconnect_from(connection_id)`, `disconnect_all()` | closes one, or everything this object opened |
+| `connection_ids()` | what this object opened and did not close |
+| `at_connection(connection_id)` | a copy that always uses one connection |
+| `close()` | closes the network channel and ends the streams; does **not** disconnect |
+| `get_capabilities()` | what the service supports; needs no connection |
+| `account_summary()` | balance, equity, margin, profit |
+| `opened_orders()` | open positions and pending orders |
+| `history(request)` | deals, at most 31 days, `limit` 1 to 1000 |
+| `journal()` | recent events and commands |
+| `symbols()` | all instruments |
+| `symbol_info(symbol_id)` | one instrument |
+| `quote(symbol_id)` | bid and ask |
+| `required_margin(request)` | TradeLocker answers `REQUIRED_MARGIN_UNSUPPORTED` |
+| `bars(request)` | price bars: M1 M5 M15 M30 H1 H4 D1 W1 MN1; at most 31 days, `limit` 1 to 1000 |
+| `get_command(operation, client_request_id)` | stored state of a trading command |
+| `order_send(request)` | places an order |
+| `order_cancel(request)` | cancels a pending order |
+| `order_modify(request)` | changes a pending order |
+| `position_close(request)` | closes a position or part of it; needs a quantity |
+| `position_modify(request)` | changes stop loss or take profit |
+| `take_dropped_trades()` | trades whose futures were dropped on their way |
+| `sent_trades()` | every trade this object sent, with its request id and connection |
+| `on_quotes(symbol_ids)` | stream of prices, 1 to 20 symbols |
+| `on_trade()` | stream of positions and orders |
+| `on_account()` | stream of account figures |
+
+Reads are tried up to three times when the service is briefly unavailable (status `UNAVAILABLE`), within the call timeout.
+Nothing else is repeated. Redirects are never followed.
+
+An account is cheap to clone; the clones share one state. Use it inside one tokio runtime.
+
+## Connections
+
+One account object can open several connections, one after another. Calls use the newest one.
+
+* Connecting again does **not** close the earlier connection. It stays billed and stays in `connection_ids()`.
+* Every call, every retry and every stream stays on the connection that was in use when you made the call. A later `connect` never
+  moves an order that is being prepared, or a running stream.
+* Each `connect` gets a new GUID from the SDK. When the answer of `connect` is lost, calling it again for the same account uses the same
+  GUID, so you do not open a second connection.
+* Symbol ids belong to one connection. Another account can have other ids.
+
+```rust
+account.connect("1").await?;
+let first = account.id();
+account.connect("2").await?;
+let summary = account.at_connection(first.as_str()).account_summary().await?; // account 1
+account.disconnect_from(first).await?;
+account.disconnect().await?;
+```
+
+## Numbers
+
+Money, prices and quantities are decimal text on the wire.
+
+```rust
+let price = dec(Decimal::new(110001, 5)); // 1.10001; a float does not compile
+let balance = to_decimal(&summary.balance)?; // None means "not available", never zero
+```
+
+A `Decimal` holds 28 digits. A longer number in a reply is an error, never a rounded number; its exact text is in `value`.
+
+Quantities are units, not lots.

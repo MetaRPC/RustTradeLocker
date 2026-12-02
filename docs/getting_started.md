@@ -1,0 +1,89 @@
+# Getting started
+
+## Install
+
+Rust 1.88 or newer. The crate is not on crates.io. Add it from the repository:
+
+```toml
+[dependencies]
+metarpc-tradelocker = { git = "https://github.com/MetaRPC/RustTradeLocker.git" }
+tokio = { version = "1", features = ["full"] }
+```
+
+You need a C compiler for the TLS library `ring`. You do not need `protoc`.
+
+On Windows you can use the MSVC toolchain, or the GNU toolchain (`x86_64-pc-windows-gnu`) with MinGW-w64 on `PATH`.
+
+## API key and trial
+
+Get a key at [mrpc.pro/my](https://mrpc.pro/my). Pass it to `new`, or set the environment variable `MRPC_API_KEY`.
+
+```rust
+let account = TradeLockerAccount::new("your_mrpc_api_key")?;
+let account = TradeLockerAccount::from_env()?;
+```
+
+Without a key the SDK sends `TRIAL`, and `account.is_trial()` is true. In the trial:
+
+* a connection closes by itself after about 15 minutes, while your positions stay open at the broker;
+* you get 3 connections per sign-in, and a limited number of starts per broker account and day;
+* the service chooses the connection ids, so an `id` of your own is ignored;
+* anyone who knows the connection id can use the connection. Keep it private.
+
+Never trade unattended with the trial.
+
+`TradeLockerAccount::builder()` has the other settings: `grpc_server`, `id`, `call_timeout` and `stream_silence`.
+A server without TLS (`http://`) is accepted only on `localhost`, `127.0.0.1` and `[::1]`.
+
+## Sign in
+
+```rust
+account.authenticate_with_password(email, password, server).await?;
+```
+
+The password is sent once and the SDK does not keep it.
+
+To connect on a later run without signing in again, store the grant id (it is a secret):
+
+```rust
+let grant_id = account.grant_id(); // store this
+account.connect_with_grant(account_id, grant_id).await?;
+```
+
+## Choose an account and connect
+
+`account.accounts()` lists the accounts of this sign-in. It can be empty. Show the number, the name and whether it is live, and let the
+user choose one.
+
+```rust
+for a in account.accounts() {
+    println!("{} {} live: {}", a.account_number, a.name, a.live);
+}
+let wanted = "1001"; // what the user typed
+let accounts = account.accounts();
+let chosen = accounts.iter().find(|a| a.account_number == wanted && !a.live);
+let chosen = chosen.ok_or("no such demo account")?;
+account.connect(chosen.account_id.as_str()).await?;
+```
+
+`connect` fills `account.id()`, the connection id. Keep it private.
+Give the builder a GUID of your own as `id` to use the same connection id on every run.
+`connect` and the sign-in calls are never repeated by the SDK.
+
+## First read
+
+```rust
+let summary = account.account_summary().await?;
+println!("{:?} {}", to_decimal(&summary.balance)?, summary.currency);
+account.disconnect().await?;
+```
+
+## Limits
+
+| Call | Limit |
+| :-- | :-- |
+| `history`, `bars` | `limit` is required, 1 to 1000; at most 31 days per call. `has_more` means there is more: ask again with a later start |
+| `service.history`, `service.bars` | the same, with the limit 1000 |
+| `history` | TradeLocker usually returns only the current session of the broker. Look at `coverage`. The profit of a deal is usually missing |
+| `on_quotes` | 1 to 20 symbols |
+| request ids | 8 to 100 characters of `A-Z a-z 0-9 _ -` |

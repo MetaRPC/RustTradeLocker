@@ -1,0 +1,8 @@
+target/
+Cargo.lock
+site/
+
+.cache/
+.env
+.idea/
+.vscode/

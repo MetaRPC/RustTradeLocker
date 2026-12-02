@@ -1,0 +1,136 @@
+syntax = "proto3";
+package tradelocker_api.v1;
+option csharp_namespace = "MetaRPC.TradeLocker.Api";
+option go_package = "github.com/MetaRPC/GoTradeLocker/package;tradelocker_api";
+option java_package = "pro.mrpc.tradelocker.api";
+option java_multiple_files = true;
+
+// All monetary/quantity values are lossless decimal strings; quantities are UNITS.
+message DecimalValue { string value = 1; }
+message Empty {}
+message AuthenticationRequest {
+  string access_token = 1;
+  string refresh_token = 2;
+  string email = 3;
+  string password = 4;
+  string server = 5;
+}
+message ProviderAccount { string account_id = 1; string account_number = 2; string name = 3; string currency = 4; bool live = 5; }
+message AuthenticationReply { string grant_id = 1; repeated ProviderAccount accounts = 2; }
+message ConnectRequest { string grant_id = 1; string account_id = 2; }
+// created_ms: when the connection was opened (unix ms). expires_ms: set only for trial connections (omitted = no expiry).
+message ConnectionData { string id = 1; string account_id = 2; string environment = 3; int64 created_ms = 4; int64 expires_ms = 5; }
+message ConnectionReply { ConnectionData data = 1; }
+// Reconnect checks and repairs the broker link of an existing connection. No sign-in data is sent and nothing is sent to the market.
+// force_reconnection builds the link again even if it is alive. Forced reconnects are limited per account: see throttled and retry_after_ms.
+message ReconnectRequest { optional bool force_reconnection = 1; }
+// link_was_alive: the link answered before anything was changed; absent when it was not asked (a forced reconnect). link_was_recreated: this call built the link again.
+// throttled: a forced reconnect came too soon; the other fields then describe the last one and retry_after_ms is the wait. completed_ms: unix ms. actions: token_refreshed, caches_cleared, streams_restarted.
+message ReconnectData {
+  string id = 1; string account_id = 2; string environment = 3; int64 created_ms = 4; int64 expires_ms = 5;
+  optional bool link_was_alive = 6; bool link_was_recreated = 7; bool tokens_refreshed = 8; bool throttled = 9;
+  int64 completed_ms = 10; int64 retry_after_ms = 11; repeated string actions = 12;
+}
+message ReconnectReply { ReconnectData data = 1; }
+// Every field after free_margin is optional: omitted means the provider did not supply it (never zero).
+// profit: floating profit/loss of the open positions. margin_level: equity / margin x 100, only when margin > 0.
+message AccountSummaryReply {
+ string account_id = 1; string currency = 2; DecimalValue balance = 3; DecimalValue equity = 4; DecimalValue margin = 5; DecimalValue free_margin = 6;
+ DecimalValue profit = 7; DecimalValue margin_level = 8; DecimalValue leverage = 9; string account_number = 10; string name = 11;
+}
+message Instrument {
+ string id = 1; string name = 2; int32 digits = 3; DecimalValue min_quantity = 4; DecimalValue max_quantity = 5;
+ DecimalValue quantity_step = 6; DecimalValue lot_size = 7; string info_route_id = 8; string trade_route_id = 9;
+ // Optional (omitted = unavailable): tick_size/tick_value as published by the provider, currencies, swap rates, category, whether trading is open now.
+ DecimalValue tick_size = 10; DecimalValue tick_value = 11; string base_currency = 12; string quote_currency = 13;
+ DecimalValue swap_long = 14; DecimalValue swap_short = 15; string category = 16; optional bool trading_enabled = 17;
+}
+message InstrumentsReply { repeated Instrument instruments = 1; }
+message SymbolRequest { string symbol_id = 1; }
+message Quote { string symbol_id = 1; DecimalValue bid = 2; DecimalValue ask = 3; int64 timestamp_ms = 4; }
+message Position { string id = 1; string symbol_id = 2; string side = 3; DecimalValue quantity = 4; DecimalValue price = 5; DecimalValue stop_loss = 6; DecimalValue take_profit = 7; string stop_loss_order_id = 8; string take_profit_order_id = 9; int64 opened_ms = 10; string comment = 11;
+ // Optional (omitted = unavailable). profit/swap/commission/margin are in the account currency; current_price is the price a close would get (bid for buy, ask for sell).
+ DecimalValue profit = 12; DecimalValue swap = 13; DecimalValue commission = 14; DecimalValue margin = 15; DecimalValue current_price = 16;
+}
+message Order { string id = 1; string symbol_id = 2; string side = 3; string type = 4; string status = 5; DecimalValue quantity = 6; DecimalValue price = 7; string position_id = 8; string correlation_id = 9; DecimalValue stop_loss = 10; DecimalValue take_profit = 11; int64 opened_ms = 12; }
+message Snapshot { repeated Position positions = 1; repeated Order orders = 2; int64 timestamp_ms = 3; }
+message PlaceOrderRequest {
+ string client_request_id = 1; string symbol_id = 2; string side = 3; string type = 4;
+ DecimalValue quantity = 5; DecimalValue price = 6; DecimalValue stop_loss = 7; DecimalValue take_profit = 8;
+}
+message CancelOrderRequest { string client_request_id = 1; string order_id = 2; }
+message ModifyOrderRequest { string client_request_id = 1; string order_id = 2; DecimalValue quantity = 3; DecimalValue price = 4; ProtectionChange stop_loss = 5; ProtectionChange take_profit = 6; }
+message ClosePositionRequest { string client_request_id = 1; string position_id = 2; DecimalValue quantity = 3; }
+// Omitted protection leaves it unchanged; clear=true removes it; value sets an absolute price.
+message ProtectionChange { oneof change { DecimalValue value = 1; bool clear = 2; } }
+message ModifyPositionRequest { string client_request_id = 1; string position_id = 2; ProtectionChange stop_loss = 3; ProtectionChange take_profit = 4; }
+enum CommandState { COMMAND_STATE_UNSPECIFIED = 0; ACCEPTED = 1; DISPATCHING = 2; SUBMITTED = 3; COMPLETED = 4; REJECTED = 5; EXPIRED_BEFORE_DISPATCH = 6; EXECUTION_UNKNOWN = 7; }
+message Command {
+ string client_request_id = 1; string operation = 2; CommandState state = 3; string correlation_id = 4;
+ string order_id = 5; string position_id = 6; string error_code = 7; int64 updated_ms = 8; int64 created_ms = 9;
+ // Broker-confirmed state; absent when only submission is acknowledged.
+ Position confirmed_position = 10; Order confirmed_order = 11;
+}
+message GetCommandRequest { string client_request_id = 1; string operation = 2; }
+message HistoryRequest { int64 from_ms = 1; int64 to_ms = 2; int32 limit = 3; }
+message Deal { string id = 1; string order_id = 2; string position_id = 3; string symbol_id = 4; string side = 5; DecimalValue quantity = 6; DecimalValue price = 7; int64 timestamp_ms = 8;
+ // Optional (omitted = unavailable). entry is "in" or "out".
+ DecimalValue profit = 9; DecimalValue commission = 10; DecimalValue swap = 11; string entry = 12;
+}
+message HistoryReply { repeated Deal deals = 1; bool has_more = 2; string coverage = 3; }
+message BarsRequest { string symbol_id = 1; string period = 2; int64 from_ms = 3; int64 to_ms = 4; int32 limit = 5; }
+message Bar { int64 timestamp_ms = 1; DecimalValue open = 2; DecimalValue high = 3; DecimalValue low = 4; DecimalValue close = 5; string volume = 6; }
+message BarsReply { repeated Bar bars = 1; bool has_more = 2; }
+message SubscribeRequest { repeated string symbol_ids = 1; }
+message StreamEvent { uint64 sequence = 1; string kind = 2; string delivery = 3; Snapshot snapshot = 4; Quote quote = 5; int64 timestamp_ms = 6; AccountSummaryReply account = 7; }
+message CapabilitiesReply { string provider = 1; string environment = 2; string quote_delivery = 3; string trade_delivery = 4; repeated string order_types = 5; string quantity_unit = 6; bool live_verified = 7; bool quantity_mapping_verified = 8; string configuration_status = 9;
+ // Optional behaviours this deployment really provides (see the docs); a name that is absent is not available.
+ repeated string features = 10;
+}
+message RequiredMarginRequest { string symbol_id = 1; string side = 2; DecimalValue quantity = 3; }
+// margin is in `currency` (the account currency); source names who computed it (for example "provider_estimate").
+message RequiredMarginReply { DecimalValue margin = 1; string currency = 2; string source = 3; }
+// One line of the connection log: kind is connection, command or provider; code is a stable token; no credentials ever appear.
+message JournalEntry { int64 timestamp_ms = 1; string kind = 2; string message = 3; string code = 4; }
+message JournalReply { repeated JournalEntry entries = 1; }
+
+service Authentication {
+ rpc Authenticate(AuthenticationRequest) returns (AuthenticationReply);
+}
+service Connection {
+ rpc Connect(ConnectRequest) returns (ConnectionReply);
+ rpc ConnectByToken(Empty) returns (ConnectionReply);
+ rpc Reconnect(ReconnectRequest) returns (ReconnectReply);
+ rpc Disconnect(Empty) returns (Empty);
+}
+service AccountHelper {
+ rpc AccountSummary(Empty) returns (AccountSummaryReply);
+ rpc OpenedOrders(Empty) returns (Snapshot);
+ rpc History(HistoryRequest) returns (HistoryReply);
+ rpc Journal(Empty) returns (JournalReply);
+}
+service MarketInfo {
+ rpc Symbols(Empty) returns (InstrumentsReply);
+ rpc SymbolInfo(SymbolRequest) returns (Instrument);
+ rpc Quote(SymbolRequest) returns (.tradelocker_api.v1.Quote);
+ rpc RequiredMargin(RequiredMarginRequest) returns (RequiredMarginReply);
+}
+service TradingHelper {
+ rpc OrderSend(PlaceOrderRequest) returns (Command);
+ rpc OrderCancel(CancelOrderRequest) returns (Command);
+ rpc OrderModify(ModifyOrderRequest) returns (Command);
+ rpc PositionClose(ClosePositionRequest) returns (Command);
+ rpc PositionModify(ModifyPositionRequest) returns (Command);
+ rpc GetCommand(GetCommandRequest) returns (Command);
+}
+service QuoteHistory {
+ rpc Bars(BarsRequest) returns (BarsReply);
+}
+service SubscriptionService {
+ rpc OnQuotes(SubscribeRequest) returns (stream StreamEvent);
+ rpc OnTrade(Empty) returns (stream StreamEvent);
+ rpc OnAccount(Empty) returns (stream StreamEvent);
+}
+service Capabilities {
+ rpc GetCapabilities(Empty) returns (CapabilitiesReply);
+}
